@@ -85,10 +85,11 @@ type Client struct {
 	udpConns    []net.Conn
 	udpReorder  *ReorderBuffer
 	udpReorderM sync.Mutex
-	udpCalib    *Calibrator
-	udpLastTX   atomic.Int64
-	udpLastRX   atomic.Int64
-	udpSesDone  chan struct{}
+	udpCalib        *Calibrator
+	udpLastTX       atomic.Int64
+	udpLastRX       atomic.Int64
+	udpHandshakeRTT atomic.Int64
+	udpSesDone      chan struct{}
 
 	// Active TCP/TLS session state
 	tcpMu   sync.Mutex
@@ -363,6 +364,7 @@ func (c *Client) dialUDPHandsake(ctx context.Context) (net.Conn, *Link, error) {
 	buf := make([]byte, 2048)
 
 	var sess *Session
+	var hsRTT time.Duration
 	for {
 		init, err := c.cfg.newInitiator()
 		if err != nil {
@@ -406,6 +408,7 @@ func (c *Client) dialUDPHandsake(ctx context.Context) (net.Conn, *Link, error) {
 				s, err := tries[j].init.Finish(pkt)
 				if err == nil {
 					sess = s
+					hsRTT = time.Since(tries[j].sent)
 					break
 				}
 				var ve *VersionError
@@ -434,12 +437,17 @@ func (c *Client) dialUDPHandsake(ctx context.Context) (net.Conn, *Link, error) {
 		return nil, nil, err
 	}
 
+	var pqRTT time.Duration
 	if l.PQPending() {
+		pqStart := time.Now()
 		if err := c.runUDPPQ(ctx, conn, l); err != nil {
 			_ = conn.Close()
 			return nil, nil, err
 		}
+		pqRTT = time.Since(pqStart)
 	}
+	c.udpHandshakeRTT.Store(int64(hsRTT))
+	c.logger.Info("tsubasa: UDP session ", l.ID(), " -> ", c.server, " up (rtt=", hsRTT.Round(time.Millisecond), ", pq=", l.sess.Upgraded(), " ", pqRTT.Round(time.Millisecond), ", streams=", l.Has(CapStream), ", datagrams=", l.Has(CapDatagram), ")")
 	return conn, l, nil
 }
 
@@ -568,6 +576,7 @@ func (c *Client) runUDPSession(connectTimeout time.Duration) (bool, error) {
 			if _, err := c.udpWrite(conns[0], l.EncodeShapeCfg(win, maxWire)); err != nil {
 				c.logger.Debug("tsubasa: send shapecfg: ", err)
 			}
+			c.logger.Info("tsubasa: calibrated window [", win.Lo, ",", win.Hi, "] wire_mtu ", maxWire)
 		})
 	}
 
@@ -993,6 +1002,7 @@ func (c *Client) runTCPSession() (bool, error) {
 	c.tcpLink = l
 	c.tcpMu.Unlock()
 	c.setReady(true, nil)
+	c.logger.Info("tsubasa: TCP/TLS session ", l.ID(), " -> ", c.server, " up (pq=", l.sess.Upgraded(), ")")
 
 	sesCtx, sesCancel := context.WithCancel(c.ctx)
 	stopCancel := context.AfterFunc(sesCtx, func() { _ = sc.Close() })
@@ -1143,6 +1153,9 @@ func (c *Client) streamConn() *rstream.Conn {
 		initRTT = c.udpLink.MinRTT()
 	}
 	c.udpMu.Unlock()
+	if initRTT == 0 {
+		initRTT = time.Duration(c.udpHandshakeRTT.Load())
+	}
 	conn := rstream.New(rstream.Config{
 		Client:      true,
 		Send:        func(p []byte) error { return c.sendStream(token, p) },

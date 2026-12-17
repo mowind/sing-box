@@ -25,7 +25,7 @@ title: Tsubasa Client
   "udp_timeout": "5m",
   "paths": 1,
   "calibrate": true,
-  "discover_mtu": false,
+  "discover_mtu": true,
   "keepalive": "25s",
   "failover": "5s",
   "window": "",
@@ -135,7 +135,7 @@ Run runtime drop-window calibration probe against the server. Enabled by default
 
 ### discover_mtu
 
-Probe maximum working wire payload size during startup calibration.
+Probe maximum working wire payload size during startup calibration. Defaults to `true` (active when `calibrate` is enabled).
 
 ### keepalive
 

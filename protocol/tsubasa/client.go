@@ -113,6 +113,10 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 	if options.Calibrate != nil {
 		calibrate = *options.Calibrate
 	}
+	discoverMTU := true
+	if options.DiscoverMTU != nil {
+		discoverMTU = *options.DiscoverMTU
+	}
 
 	ce := &ClientEndpoint{
 		endpointBase: endpointBase{
@@ -139,7 +143,7 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 		Transport:   transportMode,
 		Config:      cfg,
 		Calibrate:   calibrate,
-		DiscoverMTU: options.DiscoverMTU,
+		DiscoverMTU: discoverMTU,
 		Keepalive:   time.Duration(options.Keepalive),
 		Handler:     ce,
 	})

@@ -61,7 +61,7 @@ type TsubasaClientEndpointOptions struct {
 	Address     badoption.Listable[netip.Prefix] `json:"address,omitempty"`
 	Paths       int                              `json:"paths,omitempty"`
 	Calibrate   *bool                            `json:"calibrate,omitempty"`
-	DiscoverMTU bool                             `json:"discover_mtu,omitempty"`
+	DiscoverMTU *bool                            `json:"discover_mtu,omitempty"`
 	Keepalive   badoption.Duration               `json:"keepalive,omitempty"`
 	Failover    badoption.Duration               `json:"failover,omitempty"`
 	UDPTimeout  badoption.Duration               `json:"udp_timeout,omitempty"`
