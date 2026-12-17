@@ -11,6 +11,11 @@ import (
 	"golang.org/x/net/ipv6"
 )
 
+const (
+	batchReadCount   = 32
+	batchReadBufSize = 4096
+)
+
 type udpBatchWriter struct {
 	v4   *ipv4.PacketConn
 	v6   *ipv6.PacketConn
@@ -70,4 +75,41 @@ func (w *udpBatchWriter) writeBatch(pkts [][]byte, addr net.Addr) error {
 	*msgsPtr = msgs[:0]
 	w.pool.Put(msgsPtr)
 	return retErr
+}
+
+type udpBatchReader struct {
+	v4   *ipv4.PacketConn
+	v6   *ipv6.PacketConn
+	msgs []ipv4.Message
+}
+
+func newUDPBatchReader(conn any) *udpBatchReader {
+	c, ok := common.Cast[*net.UDPConn](conn)
+	if !ok {
+		return nil
+	}
+	msgs := make([]ipv4.Message, batchReadCount)
+	backing := make([]byte, batchReadCount*batchReadBufSize)
+	for i := range msgs {
+		start := i * batchReadBufSize
+		msgs[i].Buffers = [][]byte{backing[start : start+batchReadBufSize]}
+	}
+	r := &udpBatchReader{msgs: msgs}
+	if la, _ := c.LocalAddr().(*net.UDPAddr); la != nil && la.IP.To4() != nil {
+		r.v4 = ipv4.NewPacketConn(c)
+	} else {
+		r.v6 = ipv6.NewPacketConn(c)
+	}
+	return r
+}
+
+func (r *udpBatchReader) readBatch() (int, error) {
+	if r.v4 != nil {
+		return r.v4.ReadBatch(r.msgs, 0)
+	}
+	return r.v6.ReadBatch(r.msgs, 0)
+}
+
+func (r *udpBatchReader) packet(i int) []byte {
+	return r.msgs[i].Buffers[0][:r.msgs[i].N]
 }

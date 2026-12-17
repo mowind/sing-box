@@ -13,7 +13,6 @@ import (
 
 	"github.com/sagernet/sing-box/common/tls"
 	"github.com/sagernet/sing-box/transport/tsubasa/rstream"
-	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
@@ -355,7 +354,9 @@ func (c *Client) dialUDPHandsake(ctx context.Context) (net.Conn, *Link, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	setUDPSocketBuffers(conn)
+	if rcvBuf := setUDPSocketBuffers(conn); rcvBuf > 0 && rcvBuf < 1<<20 && c.logger != nil {
+		c.logger.Warn("tsubasa: UDP receive buffer capped at ", rcvBuf, " bytes; consider raising net.core.rmem_max or granting CAP_NET_ADMIN")
+	}
 
 	type attempt struct {
 		init *Initiator
@@ -729,6 +730,28 @@ func (c *Client) udpWriteLink(conns []net.Conn, l *Link, sealed []byte) error {
 func (c *Client) pumpUDPWire(ctx context.Context, conn net.Conn, conns []net.Conn, l *Link, rb *ReorderBuffer, cal *Calibrator) error {
 	stopCancel := context.AfterFunc(ctx, func() { _ = conn.SetReadDeadline(time.Now()) })
 	defer stopCancel()
+
+	if br := newUDPBatchReader(conn); br != nil {
+		for {
+			n, err := br.readBatch()
+			if err != nil {
+				if ctx.Err() != nil {
+					return nil
+				}
+				return err
+			}
+			decoded := false
+			for i := 0; i < n; i++ {
+				if c.handleUDPDatagram(br.packet(i), conns, l, rb, cal) {
+					decoded = true
+				}
+			}
+			if decoded {
+				c.udpLastRX.Store(time.Now().UnixNano())
+			}
+		}
+	}
+
 	buf := make([]byte, maxDatagram)
 	for {
 		n, err := conn.Read(buf)
@@ -738,48 +761,53 @@ func (c *Client) pumpUDPWire(ctx context.Context, conn net.Conn, conns []net.Con
 			}
 			return err
 		}
-		pkt, err := c.unwrapUDP(buf[:n])
-		if err != nil {
-			continue
-		}
-		evs, err := l.Decode(pkt)
-		if err != nil {
-			continue
-		}
-		c.udpLastRX.Store(time.Now().UnixNano())
-
-		for _, ev := range evs {
-			switch ev.Type {
-			case EventData:
-				c.deliverUDPInbound(rb, ev)
-			case EventProbe:
-				if cal != nil {
-					cal.OnProbe(ev.Gen, ev.ProbeSize)
-				}
-			case EventProbeReq:
-				for _, spec := range ev.Specs {
-					for i := 0; i < int(spec.Count); i++ {
-						if p, perr := l.EncodeProbe(ev.Gen, int(spec.Size)); perr == nil {
-							_ = c.udpWriteLink(conns, l, p)
-						}
-					}
-				}
-			case EventShapeCfg:
-				if err := l.SetWindow(ev.Win, ev.MaxWire); err != nil {
-					c.logger.Debug("tsubasa: ignore shapecfg: ", err)
-				}
-			case EventFecCfg:
-				l.SetRedundancy(ev.Redundancy)
-				l.SetEgressLoss(ev.LossPPM)
-			case EventNack:
-				for _, w := range l.AnswerNack(ev.Nacks) {
-					_ = c.udpWriteLink(conns, l, w)
-				}
-			case EventStream:
-				c.onStream(ev)
-			}
+		if c.handleUDPDatagram(buf[:n], conns, l, rb, cal) {
+			c.udpLastRX.Store(time.Now().UnixNano())
 		}
 	}
+}
+
+func (c *Client) handleUDPDatagram(raw []byte, conns []net.Conn, l *Link, rb *ReorderBuffer, cal *Calibrator) bool {
+	pkt, err := c.unwrapUDP(raw)
+	if err != nil {
+		return false
+	}
+	evs, err := l.Decode(pkt)
+	if err != nil {
+		return false
+	}
+	for _, ev := range evs {
+		switch ev.Type {
+		case EventData:
+			c.deliverUDPInbound(rb, ev)
+		case EventProbe:
+			if cal != nil {
+				cal.OnProbe(ev.Gen, ev.ProbeSize)
+			}
+		case EventProbeReq:
+			for _, spec := range ev.Specs {
+				for i := 0; i < int(spec.Count); i++ {
+					if p, perr := l.EncodeProbe(ev.Gen, int(spec.Size)); perr == nil {
+						_ = c.udpWriteLink(conns, l, p)
+					}
+				}
+			}
+		case EventShapeCfg:
+			if err := l.SetWindow(ev.Win, ev.MaxWire); err != nil {
+				c.logger.Debug("tsubasa: ignore shapecfg: ", err)
+			}
+		case EventFecCfg:
+			l.SetRedundancy(ev.Redundancy)
+			l.SetEgressLoss(ev.LossPPM)
+		case EventNack:
+			for _, w := range l.AnswerNack(ev.Nacks) {
+				_ = c.udpWriteLink(conns, l, w)
+			}
+		case EventStream:
+			c.onStream(ev)
+		}
+	}
+	return true
 }
 
 func (c *Client) deliverUDPInbound(rb *ReorderBuffer, ev Event) {
@@ -864,13 +892,7 @@ func (c *Client) fecLoops(ctx context.Context, conns []net.Conn, l *Link) {
 
 func (c *Client) ackAndPathLoop(ctx context.Context, conns []net.Conn, l *Link) {
 	ticks := 0
-	every := int(pathAckInterval / pathTick)
-	if len(conns) > 1 {
-		every = int(20 * time.Millisecond / pathTick)
-	}
-	if every < 1 {
-		every = 1
-	}
+	every := max(int(pathAckInterval/pathTick), 1)
 	t := time.NewTicker(pathTick)
 	defer t.Stop()
 	for {
@@ -882,7 +904,7 @@ func (c *Client) ackAndPathLoop(ctx context.Context, conns []net.Conn, l *Link) 
 			for _, w := range l.PathProbes() {
 				_ = c.udpWriteLink(conns, l, w)
 			}
-			if ticks >= every {
+			if ticks >= every && l.Received() {
 				ticks = 0
 				for _, w := range l.EncodeAcks() {
 					_ = c.udpWriteLink(conns, l, w)
@@ -1268,27 +1290,6 @@ func (c *Client) closeStreams() {
 	if cs != nil {
 		cs.Close()
 		cs.Wait()
-	}
-}
-
-func setUDPSocketBuffers(conn any) {
-	type udpSocketBufferSetter interface {
-		SetReadBuffer(bytes int) error
-		SetWriteBuffer(bytes int) error
-	}
-	s, ok := common.Cast[udpSocketBufferSetter](conn)
-	if !ok {
-		return
-	}
-	growSocketBuffer(s.SetReadBuffer)
-	growSocketBuffer(s.SetWriteBuffer)
-}
-
-func growSocketBuffer(setFn func(int) error) {
-	for _, size := range []int{8 << 20, 4 << 20, 2 << 20, 1 << 20, 512 << 10} {
-		if setFn(size) == nil {
-			return
-		}
 	}
 }
 

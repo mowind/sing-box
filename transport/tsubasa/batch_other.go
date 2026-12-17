@@ -13,3 +13,17 @@ func newUDPBatchWriter(net.PacketConn) *udpBatchWriter {
 func (*udpBatchWriter) writeBatch([][]byte, net.Addr) error {
 	return nil
 }
+
+type udpBatchReader struct{}
+
+func newUDPBatchReader(any) *udpBatchReader {
+	return nil
+}
+
+func (*udpBatchReader) readBatch() (int, error) {
+	return 0, nil
+}
+
+func (*udpBatchReader) packet(int) []byte {
+	return nil
+}

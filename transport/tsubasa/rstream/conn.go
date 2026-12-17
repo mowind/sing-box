@@ -68,7 +68,7 @@ const (
 	maxAckRanges   = 32
 	maxRecvRanges  = 64
 	packetThresh   = 3
-	inQueue        = 4096
+	inQueue        = 8192
 	maxPTOProbes   = 2
 	resetStopped   = 4
 	maxShortBurst  = 256 << 10

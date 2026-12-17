@@ -423,7 +423,9 @@ func (s *Server) WritePacketBuffers(packetBuffers []*buf.Buffer, _ bool) error {
 
 // ServePacketConn runs the UDP receive and session management loops until ctx is cancelled.
 func (s *Server) ServePacketConn(ctx context.Context, conn net.PacketConn) error {
-	setUDPSocketBuffers(conn)
+	if rcvBuf := setUDPSocketBuffers(conn); rcvBuf > 0 && rcvBuf < 1<<20 && s.logger != nil {
+		s.logger.Warn("tsubasa: UDP receive buffer capped at ", rcvBuf, " bytes; consider raising net.core.rmem_max or granting CAP_NET_ADMIN")
+	}
 	s.udpSink.Store(&serverUDPSink{
 		conn:  conn,
 		batch: newUDPBatchWriter(conn),
