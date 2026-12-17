@@ -98,11 +98,13 @@ func (c *Conn) tailOnFate(lost bool) {
 		t.lossSeen++
 	}
 	t.lossEWMA += (x - t.lossEWMA) / float64(t.lossSeen)
+	c.lossPermille.Store(uint32(t.lossEWMA * 1000))
 }
 
 func (c *Conn) tailRemembered(loss float64) {
 	if loss > 0 && c.tail.lossSeen == 0 {
 		c.tail.lossEWMA, c.tail.lossSeen = min(loss, 1), lossHint
+		c.lossPermille.Store(uint32(c.tail.lossEWMA * 1000))
 	}
 }
 

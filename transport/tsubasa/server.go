@@ -207,6 +207,9 @@ type Server struct {
 	tcpConns   map[*StreamConn]struct{}
 	sessionWg  sync.WaitGroup
 	closedOnce sync.Once
+
+	txBufPool  sync.Pool
+	txSlabPool sync.Pool
 }
 
 type serverSession struct {
@@ -227,6 +230,10 @@ type serverSession struct {
 }
 
 func (ss *serverSession) touch(path uint8, addr net.Addr) {
+	ss.touchAt(path, addr, time.Now())
+}
+
+func (ss *serverSession) touchAt(path uint8, addr net.Addr, now time.Time) {
 	ss.mu.Lock()
 	if addr != nil {
 		if path == 0 || ss.peer == nil {
@@ -236,8 +243,38 @@ func (ss *serverSession) touch(path uint8, addr net.Addr) {
 			ss.paths[path] = addr
 		}
 	}
-	ss.last = time.Now()
+	ss.last = now
 	ss.mu.Unlock()
+}
+
+func (ss *serverSession) pathAddr(path uint8) net.Addr {
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	if int(path) < MaxPaths && ss.paths[path] != nil {
+		return ss.paths[path]
+	}
+	return ss.peer
+}
+
+func sameNetAddr(a, b net.Addr) bool {
+	if ua, okA := a.(*net.UDPAddr); okA {
+		if ub, okB := b.(*net.UDPAddr); okB {
+			return ua == ub || (ua != nil && ub != nil && ua.Port == ub.Port && ua.Zone == ub.Zone && ua.IP.Equal(ub.IP))
+		}
+	}
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.String() == b.String()
+}
+
+func (ss *serverSession) pathsSnapshot(now time.Time, addrs *[MaxPaths]net.Addr) net.Addr {
+	ss.mu.Lock()
+	*addrs = ss.paths
+	peer := ss.peer
+	ss.last = now
+	ss.mu.Unlock()
+	return peer
 }
 
 func (ss *serverSession) snapshot() (net.Addr, time.Time) {
@@ -301,6 +338,18 @@ func NewServer(options ServerOptions) (*Server, error) {
 		byIP:        make(map[netip.Addr]hubRoute),
 		streamConns: make(map[streamKey]*serverStreams),
 		tcpConns:    make(map[*StreamConn]struct{}),
+		txBufPool: sync.Pool{
+			New: func() any {
+				b := make([]byte, 0, 2048)
+				return &b
+			},
+		},
+		txSlabPool: sync.Pool{
+			New: func() any {
+				b := make([]byte, 0, 64*1600)
+				return &b
+			},
+		},
 	}, nil
 }
 
@@ -442,6 +491,23 @@ func (s *Server) ServePacketConn(ctx context.Context, conn net.PacketConn) error
 		s.reaper(ctx)
 	}()
 
+	rxBuf := make([]byte, 0, maxDatagram)
+	if br := newUDPBatchReader(conn); br != nil {
+		for {
+			n, err := br.readBatch()
+			if err != nil {
+				if ctx.Err() != nil || s.ctx.Err() != nil {
+					return nil
+				}
+				return err
+			}
+			now := time.Now()
+			for i := 0; i < n; i++ {
+				s.handleRawUDPPacket(ctx, &rxBuf, br.packet(i), br.addr(i), now)
+			}
+		}
+	}
+
 	buf := make([]byte, maxDatagram)
 	for {
 		n, addr, err := conn.ReadFrom(buf)
@@ -451,17 +517,20 @@ func (s *Server) ServePacketConn(ctx context.Context, conn net.PacketConn) error
 			}
 			return err
 		}
-		pkt := buf[:n]
-		key := -1
-		if s.cfg.Obfs {
-			inner, k, ok := s.unwrapUDP(pkt, addr)
-			if !ok {
-				continue
-			}
-			pkt, key = inner, k
-		}
-		s.handleUDPPacket(ctx, pkt, addr, key)
+		s.handleRawUDPPacket(ctx, &rxBuf, buf[:n], addr, time.Now())
 	}
+}
+
+func (s *Server) handleRawUDPPacket(ctx context.Context, rxBuf *[]byte, pkt []byte, addr net.Addr, now time.Time) {
+	key := -1
+	if s.cfg.Obfs {
+		inner, k, ok := s.unwrapUDP(pkt, addr)
+		if !ok {
+			return
+		}
+		pkt, key = inner, k
+	}
+	s.handleUDPPacket(ctx, rxBuf, pkt, addr, key, now)
 }
 
 func (s *Server) unwrapUDP(pkt []byte, addr net.Addr) (inner []byte, key int, ok bool) {
@@ -534,7 +603,7 @@ func (s *Server) writeUDPTo(ss *serverSession, wire []byte, addr net.Addr) (int,
 	return sink.conn.WriteTo(wire, addr)
 }
 
-func (s *Server) handleUDPPacket(ctx context.Context, pkt []byte, addr net.Addr, key int) {
+func (s *Server) handleUDPPacket(ctx context.Context, rxBuf *[]byte, pkt []byte, addr net.Addr, key int, now time.Time) {
 	if IsInit(pkt) {
 		resp, sess, sk, err := s.keys.accept(pkt, key)
 		if err != nil {
@@ -595,11 +664,24 @@ func (s *Server) handleUDPPacket(ctx context.Context, pkt []byte, addr net.Addr,
 	if ss == nil || (key >= 0 && ss.key != s.keys.keys[key]) {
 		return
 	}
-	evs, path, err := ss.link.DecodeOn(pkt)
+	var touched bool
+	onStream := func(token uint32, data []byte) {
+		var pktPath uint8
+		if len(pkt) >= 12 {
+			pktPath = ParseCounter(binary.BigEndian.Uint64(pkt[4:12])).Path
+		}
+		ss.touchAt(pktPath, addr, now)
+		touched = true
+		s.onStreamRaw(ctx, ss, token, data)
+	}
+	evs, path, nextBuf, err := ss.link.DecodeOnInto(*rxBuf, pkt, now, onStream)
+	*rxBuf = nextBuf
 	if err != nil {
 		return
 	}
-	ss.touch(path, addr)
+	if !touched {
+		ss.touchAt(path, addr, now)
+	}
 	for _, ev := range evs {
 		switch ev.Type {
 		case EventData:
@@ -629,7 +711,7 @@ func (s *Server) handleUDPPacket(ctx context.Context, pkt []byte, addr net.Addr,
 				_, _ = s.writeUDPTo(ss, w, addr)
 			}
 		case EventStream:
-			s.onStream(ctx, ss, ev)
+			s.onStreamRaw(ctx, ss, ev.Token, ev.Data)
 		}
 	}
 }
@@ -920,18 +1002,22 @@ func bufRelease(packetBuffers []*buf.Buffer) {
 }
 
 func (s *Server) onStream(ctx context.Context, ss *serverSession, ev Event) {
+	s.onStreamRaw(ctx, ss, ev.Token, ev.Data)
+}
+
+func (s *Server) onStreamRaw(ctx context.Context, ss *serverSession, token uint32, data []byte) {
 	if !s.cfg.Streams {
 		return
 	}
-	k := streamKey{ss.key, ev.Token}
+	k := streamKey{ss.key, token}
 	s.streamMu.Lock()
 	st := s.streamConns[k]
 	s.streamMu.Unlock()
 	if st == nil {
-		st = s.newServerStreams(ctx, k, ss, ev.Token)
+		st = s.newServerStreams(ctx, k, ss, token)
 	}
 	st.cur.Store(ss)
-	st.conn.Receive(ev.Data)
+	st.conn.Receive(data)
 }
 
 func (s *Server) newServerStreams(ctx context.Context, k streamKey, ss *serverSession, token uint32) *serverStreams {
@@ -968,60 +1054,125 @@ func (s *Server) logf(format string, args ...any) {
 }
 
 func (s *Server) sendStream(st *serverStreams, token uint32, p []byte) error {
-	ss := st.cur.Load()
-	w, err := ss.link.EncodeStream(token, p)
-	if err != nil {
-		return err
-	}
-	ss.touch(0, nil)
-	peer, _ := ss.snapshot()
-	if peer == nil {
-		return net.ErrClosed
-	}
-	_, err = s.writeUDPTo(ss, w, peer)
-	return err
-}
-
-func (s *Server) sendStreamBatch(st *serverStreams, token uint32, pkts [][]byte) error {
 	sink := s.udpSink.Load()
 	if sink == nil {
 		return net.ErrClosed
 	}
 	ss := st.cur.Load()
+	headroom := 0
+	if ss.key.obf != nil {
+		headroom = ObfsOverhead
+	}
+	bp := s.txBufPool.Get().(*[]byte)
+	wire, path, err := ss.link.EncodeStreamInto(*bp, headroom, token, p)
+	if err != nil {
+		s.txBufPool.Put(bp)
+		return err
+	}
+	*bp = wire[:0]
+	if ss.key.obf != nil {
+		wire = ss.key.obf.WrapInPlace(wire)
+	}
 	ss.touch(0, nil)
-	peer, _ := ss.snapshot()
+	target := ss.pathAddr(path)
+	if target == nil {
+		s.txBufPool.Put(bp)
+		return net.ErrClosed
+	}
+	_, err = sink.conn.WriteTo(wire, target)
+	s.txBufPool.Put(bp)
+	return err
+}
+
+func (s *Server) sendStreamBatch(st *serverStreams, token uint32, pkts [][]byte) error {
+	if len(pkts) == 0 {
+		return nil
+	}
+	sink := s.udpSink.Load()
+	if sink == nil {
+		return net.ErrClosed
+	}
+	ss := st.cur.Load()
+	var addrs [MaxPaths]net.Addr
+	peer := ss.pathsSnapshot(time.Now(), &addrs)
 	if peer == nil {
 		return net.ErrClosed
 	}
+	headroom := 0
+	if ss.key.obf != nil {
+		headroom = ObfsOverhead
+	}
+	sp := s.txSlabPool.Get().(*[]byte)
+	slab := *sp
+	est := len(pkts) * 1600
+	if cap(slab) < est {
+		slab = make([]byte, est)
+	} else {
+		slab = slab[:cap(slab)]
+	}
 	wires := make([][]byte, 0, len(pkts))
+	targets := make([]net.Addr, 0, len(pkts))
+	off := 0
 	var firstErr error
 	for _, p := range pkts {
-		w, err := ss.link.EncodeStream(token, p)
+		var dst []byte
+		rem := len(slab) - off
+		usedSlab := rem >= headroom+len(p)+128
+		if usedSlab {
+			dst = slab[off:off]
+		}
+		w, path, err := ss.link.EncodeStreamInto(dst, headroom, token, p)
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}
 			continue
 		}
+		if usedSlab && len(w) > 0 && &w[0] == &slab[off] {
+			off += len(w)
+		}
 		if ss.key.obf != nil {
-			w = ss.key.obf.Wrap(w)
+			w = ss.key.obf.WrapInPlace(w)
+		}
+		target := addrs[path]
+		if target == nil {
+			target = peer
 		}
 		wires = append(wires, w)
+		targets = append(targets, target)
 	}
 	if len(wires) == 0 {
+		*sp = slab[:0]
+		s.txSlabPool.Put(sp)
 		return firstErr
 	}
-	if sink.batch != nil {
-		if err := sink.batch.writeBatch(wires, peer); err != nil {
-			return err
+	start := 0
+	for start < len(wires) {
+		curAddr := targets[start]
+		end := start + 1
+		for end < len(wires) && sameNetAddr(targets[end], curAddr) {
+			end++
 		}
-		return firstErr
-	}
-	for _, w := range wires {
-		if _, err := sink.conn.WriteTo(w, peer); err != nil {
-			return err
+		batch := wires[start:end]
+		if sink.batch != nil {
+			if err := sink.batch.writeBatch(batch, curAddr); err != nil {
+				*sp = slab[:0]
+				s.txSlabPool.Put(sp)
+				return err
+			}
+		} else {
+			for _, w := range batch {
+				if _, err := sink.conn.WriteTo(w, curAddr); err != nil {
+					*sp = slab[:0]
+					s.txSlabPool.Put(sp)
+					return err
+				}
+			}
 		}
+		start = end
 	}
+	*sp = slab[:0]
+	s.txSlabPool.Put(sp)
 	return firstErr
 }
 

@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/argon2"
@@ -200,13 +201,15 @@ type Session struct {
 
 	version uint8
 	caps    Caps
-	chain   []byte
 
-	mu       sync.Mutex
-	phase    [2]*sessionKeys
-	sendNum  [2][MaxPaths]uint64
-	windows  [2][MaxPaths]*replayWindow
-	upgraded bool
+	upgradeMu sync.Mutex
+	chain     []byte
+	upgraded  atomic.Bool
+	phase     [2]atomic.Pointer[sessionKeys]
+	sendNum   [2][MaxPaths]atomic.Uint64
+
+	rxMu    [MaxPaths]sync.Mutex
+	windows [2][MaxPaths]*replayWindow
 }
 
 func (s *Session) ID() uint32     { return s.id }
@@ -216,9 +219,7 @@ func (s *Session) Has(c Caps) bool {
 }
 
 func (s *Session) Upgraded() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.upgraded
+	return s.upgraded.Load()
 }
 
 func (s *Session) Seal(frame []byte) []byte { return s.seal(0, false, frame) }
@@ -227,28 +228,44 @@ func (s *Session) SealPath(path uint8, frame []byte) []byte {
 }
 func (s *Session) SealInitial(frame []byte) []byte { return s.seal(0, true, frame) }
 
-func (s *Session) seal(path uint8, initial bool, frame []byte) []byte {
+func (s *Session) nextSendSlot(path uint8, initial bool) (cipher.AEAD, uint64) {
 	if path >= MaxPaths {
 		panic("tsubasa: path out of range")
 	}
-	s.mu.Lock()
 	ph := 0
-	if s.upgraded && !initial {
+	if !initial && s.upgraded.Load() {
 		ph = 1
 	}
-	k := s.phase[ph]
-	num := s.sendNum[ph][path]
-	s.sendNum[ph][path]++
-	s.mu.Unlock()
+	k := s.phase[ph].Load()
+	num := s.sendNum[ph][path].Add(1) - 1
 	if num > numberMask {
 		panic("tsubasa: packet numbers exhausted")
 	}
 	ctr := uint64(ph)<<63 | uint64(path)<<pathShift | num
+	return k.send, ctr
+}
 
+func (s *Session) seal(path uint8, initial bool, frame []byte) []byte {
+	aead, ctr := s.nextSendSlot(path, initial)
 	out := make([]byte, 12, 12+len(frame)+tagSize)
 	binary.BigEndian.PutUint32(out[0:4], s.id)
 	binary.BigEndian.PutUint64(out[4:12], ctr)
-	return k.send.Seal(out, nonceFor(ctr), frame, out[0:12])
+	var nonce [nonceSize]byte
+	binary.BigEndian.PutUint64(nonce[4:], ctr)
+	return aead.Seal(out, nonce[:], frame, out[0:12])
+}
+
+// SealPathInPlace seals plainLen bytes already stored at buf[12 : 12+plainLen]
+// in place, writing the 12-byte header before it and the GCM tag after it.
+// buf must have length at least 12+plainLen+tagSize.
+func (s *Session) SealPathInPlace(buf []byte, path uint8, plainLen int) ([]byte, uint64) {
+	aead, ctr := s.nextSendSlot(path, false)
+	binary.BigEndian.PutUint32(buf[0:4], s.id)
+	binary.BigEndian.PutUint64(buf[4:12], ctr)
+	var nonce [nonceSize]byte
+	binary.BigEndian.PutUint64(nonce[4:], ctr)
+	sealed := aead.Seal(buf[:12], nonce[:], buf[12:12+plainLen], buf[0:12])
+	return sealed, ctr
 }
 
 func (s *Session) Open(wire []byte) ([]byte, error) {
@@ -274,24 +291,24 @@ func (s *Session) OpenPacketInto(dst, wire []byte) ([]byte, PacketMeta, error) {
 	if pk.Upgraded {
 		ph = 1
 	}
-	s.mu.Lock()
-	k := s.phase[ph]
-	s.mu.Unlock()
+	k := s.phase[ph].Load()
 	if k == nil || pk.Path >= MaxPaths {
 		return nil, PacketMeta{}, ErrAuth
 	}
-	pt, err := k.recv.Open(dst[:0], nonceFor(ctr), wire[12:], wire[0:12])
+	var nonce [nonceSize]byte
+	binary.BigEndian.PutUint64(nonce[4:], ctr)
+	pt, err := k.recv.Open(dst[:0], nonce[:], wire[12:], wire[0:12])
 	if err != nil {
 		return nil, PacketMeta{}, ErrAuth
 	}
-	s.mu.Lock()
+	s.rxMu[pk.Path].Lock()
 	w := s.windows[ph][pk.Path]
 	if w == nil {
 		w = new(replayWindow)
 		s.windows[ph][pk.Path] = w
 	}
 	v := w.admit(pk.Number)
-	s.mu.Unlock()
+	s.rxMu[pk.Path].Unlock()
 	switch v {
 	case replayDuplicate:
 		return nil, PacketMeta{}, ErrReplay
@@ -302,8 +319,8 @@ func (s *Session) OpenPacketInto(dst, wire []byte) ([]byte, PacketMeta, error) {
 }
 
 func (s *Session) Upgrade(shared, transcript []byte) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.upgradeMu.Lock()
+	defer s.upgradeMu.Unlock()
 	if s.chain == nil {
 		return ErrNoUpgrade
 	}
@@ -316,7 +333,9 @@ func (s *Session) Upgrade(shared, transcript []byte) error {
 	if err != nil {
 		return err
 	}
-	s.phase[1], s.upgraded, s.chain = k, true, nil
+	s.phase[1].Store(k)
+	s.upgraded.Store(true)
+	s.chain = nil
 	return nil
 }
 
@@ -355,7 +374,7 @@ func newSession(psk, dh, ephC, ephS []byte, sid uint32, initiator bool, version 
 		return nil, err
 	}
 	s := &Session{id: sid, initiator: initiator, version: version, caps: caps}
-	s.phase[0] = k
+	s.phase[0].Store(k)
 	if caps&CapPQ != 0 {
 		var c [8]byte
 		binary.LittleEndian.PutUint64(c[:], uint64(caps))

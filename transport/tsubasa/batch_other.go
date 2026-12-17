@@ -6,7 +6,7 @@ import "net"
 
 type udpBatchWriter struct{}
 
-func newUDPBatchWriter(net.PacketConn) *udpBatchWriter {
+func newUDPBatchWriter(any) *udpBatchWriter {
 	return nil
 }
 
@@ -25,5 +25,9 @@ func (*udpBatchReader) readBatch() (int, error) {
 }
 
 func (*udpBatchReader) packet(int) []byte {
+	return nil
+}
+
+func (*udpBatchReader) addr(int) net.Addr {
 	return nil
 }

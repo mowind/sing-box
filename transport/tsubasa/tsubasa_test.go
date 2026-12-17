@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math/rand"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -518,6 +519,214 @@ func TestUDPWriteLinkPathRouting(t *testing.T) {
 		}
 		if err := <-errCh; err != nil {
 			t.Fatalf("path %d write failed: %v", path, err)
+		}
+	}
+}
+
+func TestObfsWrapInPlaceAndInto(t *testing.T) {
+	psk := DerivePSKCached("obfs-inplace-secret")
+	for _, mode := range []ObfsMode{ObfsModePlain, ObfsModeTLS} {
+		obf := NewObfuscator(psk, mode)
+		payload := bytes.Repeat([]byte("tsubasa-obfs-payload-"), 20)
+
+		wInto := obf.WrapInto(make([]byte, 0, ObfsOverhead+len(payload)), payload)
+		if mode == ObfsModeTLS && (wInto[0] != 0x17 || wInto[1] != 0x03 || wInto[2] != 0x03) {
+			t.Fatalf("WrapInto missing TLS header: %x", wInto[:5])
+		}
+		gotInto, err := obf.Unwrap(wInto)
+		if err != nil || !bytes.Equal(gotInto, payload) {
+			t.Fatalf("WrapInto unwrap mismatch: err=%v len=%d", err, len(gotInto))
+		}
+
+		buf := make([]byte, ObfsOverhead+len(payload))
+		copy(buf[ObfsOverhead:], payload)
+		wInPlace := obf.WrapInPlace(buf)
+		if mode == ObfsModeTLS && (wInPlace[0] != 0x17 || wInPlace[1] != 0x03 || wInPlace[2] != 0x03) {
+			t.Fatalf("WrapInPlace missing TLS header: %x", wInPlace[:5])
+		}
+		gotInPlace, err := obf.UnwrapInPlace(wInPlace)
+		if err != nil || !bytes.Equal(gotInPlace, payload) {
+			t.Fatalf("WrapInPlace unwrap mismatch: err=%v len=%d", err, len(gotInPlace))
+		}
+	}
+}
+
+func TestEncodeStreamIntoAndParallelDecodeOnInto(t *testing.T) {
+	psk := DerivePSKCached("parallel-stream-test")
+	init, err := NewInitiator(psk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	init.Announce(DefaultCapabilities &^ CapPQ)
+	hello, err := init.Hello()
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, sSrv, err := NewResponder(psk).Accept(hello)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sCli, err := init.Finish(resp)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	lCli, err := NewLink(sCli, Window{Lo: 200, Hi: 300}, DefaultWireMTU, PolicyAuto)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lSrv, err := NewLink(sSrv, Window{Lo: 200, Hi: 300}, DefaultWireMTU, PolicyAuto)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lCli.OpenPaths(4)
+	lSrv.OpenPaths(4)
+
+	obf := NewObfuscator(psk, ObfsModeTLS)
+	const nPkts = 200
+	wires := make([][]byte, nPkts)
+	expected := make([][]byte, nPkts)
+	for i := 0; i < nPkts; i++ {
+		msg := []byte("stream-pkt-" + string(rune('A'+i%26)) + "-" + string(bytes.Repeat([]byte{'x'}, 100+i%180)))
+		expected[i] = msg
+		buf, path, err := lCli.EncodeStreamInto(nil, ObfsOverhead, 777, msg)
+		if err != nil {
+			t.Fatalf("EncodeStreamInto(%d): %v", i, err)
+		}
+		if path >= MaxPaths {
+			t.Fatalf("invalid path %d", path)
+		}
+		wires[i] = obf.WrapInPlace(buf)
+	}
+
+	var mu sync.Mutex
+	got := make(map[string]int, nPkts)
+	var wg sync.WaitGroup
+	for worker := 0; worker < 4; worker++ {
+		wg.Add(1)
+		go func(start int) {
+			defer wg.Done()
+			rxBuf := make([]byte, 0, maxDatagram)
+			now := time.Now()
+			for i := start; i < nPkts; i += 4 {
+				inner, err := obf.UnwrapInPlace(append([]byte(nil), wires[i]...))
+				if err != nil {
+					t.Errorf("unwrap(%d): %v", i, err)
+					return
+				}
+				evs, _, nextBuf, err := lSrv.DecodeOnInto(rxBuf, inner, now, func(token uint32, data []byte) {
+					if token != 777 {
+						t.Errorf("unexpected token %d", token)
+						return
+					}
+					mu.Lock()
+					got[string(data)]++
+					mu.Unlock()
+				})
+				rxBuf = nextBuf
+				if err != nil || len(evs) != 0 {
+					t.Errorf("DecodeOnInto(%d): evs=%v err=%v", i, evs, err)
+					return
+				}
+			}
+		}(worker)
+	}
+	wg.Wait()
+	for i, exp := range expected {
+		if got[string(exp)] != 1 {
+			t.Fatalf("packet %d missing or duplicated: count=%d", i, got[string(exp)])
+		}
+	}
+}
+
+func TestFECReducedSolverLargeK(t *testing.T) {
+	for _, tc := range []struct {
+		k, m  int
+		mixed bool
+	}{
+		{k: 64, m: 4, mixed: false},
+		{k: 128, m: 8, mixed: true},
+	} {
+		enc := fec.NewEncoder()
+		enc.Mixed = tc.mixed
+		sources := make([][]byte, tc.k)
+		for i := 0; i < tc.k; i++ {
+			b := make([]byte, 200+i%50)
+			binary.BigEndian.PutUint32(b, uint32(i+1))
+			sources[i] = b
+			enc.AddSource(b)
+		}
+		metas, coded := enc.Seal(tc.m)
+
+		dec := fec.NewDecoder(4)
+		dropSet := make(map[int]bool)
+		for j := 0; j < tc.m; j++ {
+			dropSet[j*7+1] = true
+		}
+		for i := 0; i < tc.k; i++ {
+			if dropSet[i] {
+				continue
+			}
+			_ = dec.AddSource(0, i, sources[i])
+		}
+		recovered := make(map[int][]byte)
+		for r := range metas {
+			for _, rec := range dec.AddRepair(metas[r], coded[r]) {
+				if rec.Reconstructed {
+					recovered[rec.Idx] = rec.Payload
+				}
+			}
+		}
+		if len(recovered) != tc.m {
+			t.Fatalf("k=%d m=%d: recovered %d packets, want %d", tc.k, tc.m, len(recovered), tc.m)
+		}
+		for idx := range dropSet {
+			if !bytes.Equal(recovered[idx], sources[idx]) {
+				t.Fatalf("k=%d m=%d idx=%d payload mismatch", tc.k, tc.m, idx)
+			}
+		}
+	}
+
+	// Verify singular matrix returns nil without panic or partial corruption.
+	enc := fec.NewEncoder()
+	sources := make([][]byte, 8)
+	for i := range sources {
+		sources[i] = []byte{byte(i + 1), 0xAA, 0xBB}
+		enc.AddSource(sources[i])
+	}
+	metas, coded := enc.Seal(2)
+	dec := fec.NewDecoder(2)
+	for i := 2; i < 8; i++ {
+		dec.AddSource(0, i, sources[i])
+	}
+	// Duplicate the same repair meta with distinct seed is not normally possible,
+	// so provide only 1 repair for 2 missing packets -> cannot solve yet.
+	if rec := dec.AddRepair(metas[0], coded[0]); len(rec) != 0 {
+		t.Fatalf("expected no recovery under-ranked, got %d", len(rec))
+	}
+	_ = coded[1]
+}
+
+func BenchmarkFECReducedDecodeK128M4(b *testing.B) {
+	const k, m = 128, 4
+	enc := fec.NewEncoder()
+	enc.Mixed = true
+	sources := make([][]byte, k)
+	for i := 0; i < k; i++ {
+		p := make([]byte, 700)
+		binary.BigEndian.PutUint32(p, uint32(i))
+		sources[i] = p
+		enc.AddSource(p)
+	}
+	metas, coded := enc.Seal(m)
+	b.ResetTimer()
+	for it := 0; it < b.N; it++ {
+		dec := fec.NewDecoder(2)
+		for i := m; i < k; i++ {
+			dec.AddSource(0, i, sources[i])
+		}
+		for r := 0; r < m; r++ {
+			dec.AddRepair(metas[r], coded[r])
 		}
 	}
 }

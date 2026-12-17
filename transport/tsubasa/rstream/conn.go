@@ -65,8 +65,8 @@ var (
 
 const (
 	ackEvery       = 8
-	maxAckRanges   = 32
-	maxRecvRanges  = 64
+	maxAckRanges   = 64
+	maxRecvRanges  = 128
 	packetThresh   = 3
 	inQueue        = 8192
 	maxPTOProbes   = 2
@@ -178,6 +178,12 @@ type Conn struct {
 	snap             Stats
 	connConsumedBase uint64
 	closedPeer       map[uint64]time.Time
+
+	wakeList      []*Stream
+	streamScratch []*Stream
+	lastReap      time.Time
+	reapDue       bool
+	lastPublish   time.Time
 }
 
 type ctrlFrame struct {
@@ -408,6 +414,17 @@ func (c *Conn) signal() {
 	}
 }
 
+func (c *Conn) flushWakes() {
+	for i, s := range c.wakeList {
+		s.mu.Lock()
+		s.wakePending = false
+		s.cond.Broadcast()
+		s.mu.Unlock()
+		c.wakeList[i] = nil
+	}
+	c.wakeList = c.wakeList[:0]
+}
+
 func (c *Conn) run() {
 	t := time.NewTimer(time.Hour)
 	defer t.Stop()
@@ -419,12 +436,13 @@ func (c *Conn) run() {
 			for i := 0; i < 64; i++ {
 				select {
 				case p := <-c.in:
-					c.onPacket(p, time.Now())
+					c.onPacket(p, now)
 					continue
 				default:
 				}
 				break
 			}
+			c.flushWakes()
 		case <-c.wake:
 		case <-c.pingReq:
 			c.pingDue = true
@@ -432,19 +450,30 @@ func (c *Conn) run() {
 			r <- c.dump(time.Now())
 		case <-t.C:
 		case <-c.done:
+			c.flushWakes()
+			c.publish()
 			return
 		}
 		now := time.Now()
 		c.onTimers(now)
+		c.flushWakes()
 		c.sendAll(now)
-		c.reap()
-		c.publish()
+		if c.reapDue || now.Sub(c.lastReap) >= 50*time.Millisecond {
+			c.reap()
+			c.reapDue = false
+			c.lastReap = now
+		}
+		if c.lastPublish.IsZero() || now.Sub(c.lastPublish) >= 50*time.Millisecond {
+			c.publish()
+			c.lastPublish = now
+		}
 		t.Reset(c.nextDeadline(time.Now()))
 	}
 }
 
 func (c *Conn) onPacket(p []byte, now time.Time) {
-	pn, frames, err := parsePacket(p)
+	var framesBuf [4]frame
+	pn, frames, err := parsePacketInto(p, framesBuf[:0])
 	if err != nil {
 		return
 	}
@@ -550,6 +579,7 @@ func (c *Conn) onPacket(p []byte, now time.Time) {
 				s.mu.Lock()
 				s.resetRecv = true
 				s.mu.Unlock()
+				c.reapDue = true
 				s.fail(ErrReset)
 			}
 		}
@@ -610,6 +640,7 @@ func (c *Conn) onStreamData(s *Stream, off uint64, data []byte, fin bool) {
 	}
 	if fin {
 		s.finRecv, s.recvFinOff = true, end
+		c.reapDue = true
 	}
 	if end > s.recvHigh {
 		c.connRecvd += end - s.recvHigh
@@ -620,20 +651,29 @@ func (c *Conn) onStreamData(s *Stream, off uint64, data []byte, fin bool) {
 			s.keepSegment(off, data)
 		} else {
 			s.deliverLocked(data[s.recvNext-off:])
-			for len(s.segs) > 0 && s.segs[0].off <= s.recvNext {
-				sg := s.segs[0]
-				s.segs[0] = segment{}
-				s.segs = s.segs[1:]
+			for s.segHead < len(s.segs) && s.segs[s.segHead].off <= s.recvNext {
+				sg := s.segs[s.segHead]
+				s.segs[s.segHead] = segment{}
+				s.segHead++
 				if e := sg.off + uint64(len(sg.b)); e > s.recvNext {
 					s.deliverLocked(sg.b[s.recvNext-sg.off:])
 				}
 			}
-			if len(s.segs) == 0 {
-				s.segs = nil
+			if s.segHead == len(s.segs) {
+				s.segs = s.segs[:0]
+				s.segHead = 0
+			} else if s.segHead >= 64 && s.segHead*2 >= len(s.segs) {
+				n := copy(s.segs, s.segs[s.segHead:])
+				clear(s.segs[n:])
+				s.segs = s.segs[:n]
+				s.segHead = 0
 			}
 		}
 	}
-	s.cond.Broadcast()
+	if !s.wakePending {
+		s.wakePending = true
+		c.wakeList = append(c.wakeList, s)
+	}
 }
 
 func (c *Conn) onAck(f *frame, now time.Time) {
@@ -759,6 +799,7 @@ func (c *Conn) onFramesAcked(p *sentPacket) {
 				s.retx.remove(f.off, f.off+f.len)
 				if f.fin {
 					s.finAcked = true
+					c.reapDue = true
 				}
 				s.releaseAcked()
 				s.mu.Unlock()
@@ -774,6 +815,7 @@ func (c *Conn) onFramesAcked(p *sentPacket) {
 				s.mu.Lock()
 				s.resetAcked = true
 				s.mu.Unlock()
+				c.reapDue = true
 			}
 		}
 	}
@@ -1035,6 +1077,10 @@ func (c *Conn) wantSend() bool {
 func (c *Conn) sendAll(now time.Time) {
 	c.sendCopies(now)
 	c.queueWindowUpdates()
+	defer func() {
+		clear(c.streamScratch)
+		c.streamScratch = c.streamScratch[:0]
+	}()
 	c.queueAckFrequency()
 	defer c.flush(now)
 	c.crCheck(now)
@@ -1094,7 +1140,7 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 	b := binary.AppendUvarint(make([]byte, 0, maxPacket), pn)
 	hasAck, ackRides := false, !c.ackNow
 	if c.ackNow || (!c.ackDue.IsZero() && withData) {
-		if rs := c.ackRanges(); len(rs) > 0 {
+		if rs := c.ackRanges(maxPacket); len(rs) > 0 {
 			for _, r := range c.rebuiltReports {
 				b = appendRebuilt(b, r.first, r.bitmap)
 			}
@@ -1230,6 +1276,13 @@ func (c *Conn) copiesFor(frames []sentFrame, size int) int {
 		c.copyCredit -= size
 		got++
 	}
+	if got == 0 && size <= 256 && c.tail.lossEWMA >= 0.03 {
+		for _, f := range frames {
+			if f.typ == fMaxData || f.typ == fOpen {
+				return 1
+			}
+		}
+	}
 	return got
 }
 
@@ -1275,10 +1328,11 @@ func (c *Conn) sendFailed(now time.Time, n int, err error) {
 	}
 }
 
-func (c *Conn) ackRanges() []ackRange {
+func (c *Conn) ackRanges(maxPacket int) []ackRange {
+	limit := min(maxAckRanges, max(maxPacket/8, 16))
 	rs := c.recvd.r
-	out := make([]ackRange, 0, maxAckRanges)
-	for i := len(rs) - 1; i >= 0 && len(out) < maxAckRanges; i-- {
+	out := make([]ackRange, 0, limit)
+	for i := len(rs) - 1; i >= 0 && len(out) < limit; i-- {
 		out = append(out, ackRange{rs[i].start, rs[i].end - 1})
 	}
 	return out
@@ -1287,10 +1341,11 @@ func (c *Conn) ackRanges() []ackRange {
 func (c *Conn) queueWindowUpdates() {
 	c.backlog = 0
 	c.mu.Lock()
-	ss := make([]*Stream, 0, len(c.streams))
+	ss := c.streamScratch[:0]
 	for _, s := range c.streams {
 		ss = append(ss, s)
 	}
+	c.streamScratch = ss
 	c.mu.Unlock()
 	var consumed uint64
 	var resets []*Stream
@@ -1347,12 +1402,7 @@ func (c *Conn) fill(b []byte, maxPacket int, frames []sentFrame) ([]byte, []sent
 		c.ctrl = c.ctrl[1:]
 	}
 	b, frames = c.fillDatagrams(b, maxPacket, frames)
-	c.mu.Lock()
-	ss := make([]*Stream, 0, len(c.streams))
-	for _, s := range c.streams {
-		ss = append(ss, s)
-	}
-	c.mu.Unlock()
+	ss := c.streamScratch
 	for pass := 0; pass < 2; pass++ {
 		n := len(ss)
 		for k := 0; k < n; k++ {
@@ -1484,6 +1534,60 @@ func (c *Conn) probeData(b []byte, maxPacket int) ([]byte, []sentFrame) {
 			return b, frames
 		}
 	}
+	var frames []sentFrame
+	var seenMax []uint64
+	for i := len(c.unacked) - 1; i >= 0; i-- {
+		p := c.unacked[i]
+		if p == nil {
+			continue
+		}
+		for _, f := range p.frames {
+			switch f.typ {
+			case fMaxData:
+				if slices.Contains(seenMax, f.id) {
+					continue
+				}
+				if f.id != 0 && c.stream(f.id) == nil {
+					continue
+				}
+				nb := appendMaxData(b, f.id, f.max)
+				if len(nb) > maxPacket {
+					continue
+				}
+				b = nb
+				seenMax = append(seenMax, f.id)
+				frames = append(frames, sentFrame{typ: fMaxData, id: f.id, max: f.max})
+			case fOpen:
+				s := c.stream(f.id)
+				if s == nil {
+					continue
+				}
+				s.mu.Lock()
+				openOK := !s.openAcked && !s.resetSent && !s.resetRecv
+				addr := s.addr
+				s.mu.Unlock()
+				if !openOK {
+					continue
+				}
+				nb := appendOpen(b, s.id, addr)
+				if len(nb) > maxPacket {
+					continue
+				}
+				b = nb
+				frames = append(frames, sentFrame{typ: fOpen, id: s.id})
+			case fReset:
+				nb := appendReset(b, f.id, f.code)
+				if len(nb) > maxPacket {
+					continue
+				}
+				b = nb
+				frames = append(frames, sentFrame{typ: fReset, id: f.id, code: f.code})
+			}
+		}
+	}
+	if len(frames) > 0 {
+		return b, frames
+	}
 	return b, nil
 }
 
@@ -1492,6 +1596,7 @@ func (c *Conn) resetStream(s *Stream, code byte) {
 	already := s.resetSent
 	s.resetSent = true
 	s.mu.Unlock()
+	c.reapDue = true
 	if !already {
 		c.ctrl = append(c.ctrl, ctrlFrame{typ: fReset, id: s.id, code: code})
 	}

@@ -114,6 +114,27 @@ func (p SizingParams) Validate() error {
 	return nil
 }
 
+func (p SizingParams) PlanSingle(app int) (padTo int, ok bool) {
+	if app < 0 {
+		return 0, false
+	}
+	plain := p.DataHdr + app
+	wire := p.Wire(plain)
+	if wire <= p.MaxWire && !p.inWin(wire) {
+		return plain, true
+	}
+	padTargetWire := p.Win.Hi + 1
+	canPadUp := p.Win.active() && padTargetWire <= p.MaxWire
+	if p.inWin(wire) && wire <= p.MaxWire && p.Policy != PolicySplit && canPadUp {
+		padPlain := padTargetWire - p.Overhead
+		if padPlain < plain {
+			padPlain = plain
+		}
+		return padPlain, true
+	}
+	return 0, false
+}
+
 func (p SizingParams) Plan(app int) ([]Chunk, error) {
 	if app < 0 {
 		return nil, fmt.Errorf("tsubasa: negative app length %d", app)

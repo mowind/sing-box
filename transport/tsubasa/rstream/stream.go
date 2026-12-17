@@ -33,15 +33,17 @@ type Stream struct {
 	openSent    bool
 	openAcked   bool
 
-	readQ      byteQueue
-	readClosed bool
-	consumed   uint64
-	recvNext   uint64
-	recvHigh   uint64
-	recvMax    uint64
-	segs       []segment
-	finRecv    bool
-	recvFinOff uint64
+	readQ       byteQueue
+	readClosed  bool
+	consumed    uint64
+	recvNext    uint64
+	recvHigh    uint64
+	recvMax     uint64
+	segs        []segment
+	segHead     int
+	wakePending bool
+	finRecv     bool
+	recvFinOff  uint64
 
 	resetSent, resetRecv, resetAcked bool
 	wantReset                        bool
@@ -261,16 +263,31 @@ type segment struct {
 }
 
 func (s *Stream) keepSegment(off uint64, data []byte) {
-	i := sort.Search(len(s.segs), func(i int) bool { return s.segs[i].off >= off })
-	if i < len(s.segs) && s.segs[i].off == off {
-		if len(s.segs[i].b) < len(data) {
-			s.segs[i].b = append([]byte(nil), data...)
+	live := s.segs[s.segHead:]
+	i := sort.Search(len(live), func(i int) bool { return live[i].off >= off })
+	if i < len(live) && live[i].off == off {
+		if len(live[i].b) < len(data) {
+			live[i].b = copySegData(data)
 		}
 		return
 	}
+	if s.segHead > 0 && len(s.segs) == cap(s.segs) {
+		n := copy(s.segs, live)
+		clear(s.segs[n:])
+		s.segs = s.segs[:n]
+		s.segHead = 0
+	}
+	idx := s.segHead + i
 	s.segs = append(s.segs, segment{})
-	copy(s.segs[i+1:], s.segs[i:])
-	s.segs[i] = segment{off, append([]byte(nil), data...)}
+	copy(s.segs[idx+1:], s.segs[idx:])
+	s.segs[idx] = segment{off, copySegData(data)}
+}
+
+func copySegData(data []byte) []byte {
+	if cap(data)-len(data) <= 256 {
+		return data
+	}
+	return append([]byte(nil), data...)
 }
 
 func (s *Stream) deliverLocked(b []byte) {

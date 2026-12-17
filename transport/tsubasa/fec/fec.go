@@ -10,6 +10,7 @@ import (
 var (
 	gfExp [512]byte
 	gfLog [256]byte
+	gfMul [256][256]byte
 )
 
 func init() {
@@ -25,35 +26,45 @@ func init() {
 	for i := 255; i < 512; i++ {
 		gfExp[i] = gfExp[i-255]
 	}
+	for a := 1; a < 256; a++ {
+		la := int(gfLog[a])
+		for b := 1; b < 256; b++ {
+			gfMul[a][b] = gfExp[la+int(gfLog[b])]
+		}
+	}
 }
 
 func ginv(a byte) byte { return gfExp[255-int(gfLog[a])] }
 
 func addMul(dst, src []byte, c byte) {
-	if c == 0 {
+	if c == 0 || len(dst) == 0 {
 		return
 	}
-	lc := int(gfLog[c])
-	for i := range dst {
-		if s := src[i]; s != 0 {
-			dst[i] ^= gfExp[lc+int(gfLog[s])]
+	if c == 1 {
+		_ = src[len(dst)-1]
+		for i := range dst {
+			dst[i] ^= src[i]
 		}
+		return
+	}
+	row := &gfMul[c]
+	_ = src[len(dst)-1]
+	for i := range dst {
+		dst[i] ^= row[src[i]]
 	}
 }
 
 func scale(v []byte, c byte) {
-	if c == 1 {
+	if c == 1 || len(v) == 0 {
 		return
 	}
 	if c == 0 {
 		clear(v)
 		return
 	}
-	lc := int(gfLog[c])
-	for i := range v {
-		if s := v[i]; s != 0 {
-			v[i] = gfExp[lc+int(gfLog[s])]
-		}
+	row := &gfMul[c]
+	for i, s := range v {
+		v[i] = row[s]
 	}
 }
 
@@ -340,9 +351,9 @@ func encodeRepair(gen uint32, r int, src [][]byte, E int, tmp []byte, mixed bool
 	coeffs := coeffsFor(seed, k, mixed)
 	tmp = tmp[:E]
 	for i, s := range src {
-		clear(tmp)
 		binary.BigEndian.PutUint16(tmp[0:symLenHdr], uint16(len(s)))
 		copy(tmp[symLenHdr:], s)
+		clear(tmp[symLenHdr+len(s):])
 		addMul(c, tmp, coeffs[i])
 	}
 	return RepairMeta{Gen: gen, K: uint16(k), E: uint16(E), Seed: seed, Mixed: mixed}, c
@@ -752,26 +763,49 @@ func (d *Decoder) trySolve(gen uint32, gs *genState) []Recovered {
 	if len(gs.have)+len(gs.repairs) < gs.k {
 		return nil
 	}
-	var rows [][]byte
-	var rhs [][]byte
+	missing := make([]int, 0, gs.k-len(gs.have))
+	for idx := 0; idx < gs.k; idx++ {
+		if _, ok := gs.have[idx]; !ok {
+			missing = append(missing, idx)
+		}
+	}
+	m := len(missing)
+	if m == 0 {
+		gs.solved = true
+		d.finalize(gs)
+		gs.release()
+		return nil
+	}
+	nRep := len(gs.repairs)
+	subRows := make([][]byte, nRep)
+	subRHS := make([][]byte, nRep)
+	repCoeffs := make([][]byte, nRep)
+	for r, rp := range gs.repairs {
+		coeffs := coeffsFor(rp.seed, gs.k, rp.mixed)
+		repCoeffs[r] = coeffs
+		subRHS[r] = append([]byte(nil), rp.coded...)
+		row := make([]byte, m)
+		for j, missIdx := range missing {
+			row[j] = coeffs[missIdx]
+		}
+		subRows[r] = row
+	}
+	sym := make([]byte, gs.e)
 	for idx, payload := range gs.have {
-		if idx >= gs.k {
+		if idx >= gs.k || symLenHdr+len(payload) > gs.e {
 			continue
 		}
-		row := make([]byte, gs.k)
-		row[idx] = 1
-		sym := make([]byte, gs.e)
 		binary.BigEndian.PutUint16(sym[0:symLenHdr], uint16(len(payload)))
 		copy(sym[symLenHdr:], payload)
-		rows = append(rows, row)
-		rhs = append(rhs, sym)
-	}
-	for _, rp := range gs.repairs {
-		rows = append(rows, coeffsFor(rp.seed, gs.k, rp.mixed))
-		rhs = append(rhs, rp.coded)
+		clear(sym[symLenHdr+len(payload):])
+		for r := 0; r < nRep; r++ {
+			if c := repCoeffs[r][idx]; c != 0 {
+				addMul(subRHS[r], sym, c)
+			}
+		}
 	}
 
-	sol := solve(rows, rhs, gs.k, gs.e)
+	sol := solve(subRows, subRHS, m, gs.e)
 	if sol == nil {
 		return nil
 	}
@@ -779,12 +813,12 @@ func (d *Decoder) trySolve(gen uint32, gs *genState) []Recovered {
 	gs.nRepairs, gs.solvedAt = len(gs.repairs), d.now()
 	d.rebuilt = append(d.rebuilt, gs)
 	var out []Recovered
-	for idx := 0; idx < gs.k; idx++ {
+	for j, idx := range missing {
 		if gs.delivered[idx] {
 			continue
 		}
-		n := int(binary.BigEndian.Uint16(sol[idx][0:symLenHdr]))
-		if symLenHdr+n > len(sol[idx]) {
+		n := int(binary.BigEndian.Uint16(sol[j][0:symLenHdr]))
+		if symLenHdr+n > len(sol[j]) {
 			continue
 		}
 		gs.delivered[idx] = true
@@ -792,7 +826,7 @@ func (d *Decoder) trySolve(gen uint32, gs *genState) []Recovered {
 			Gen:           gen,
 			Idx:           idx,
 			Reconstructed: true,
-			Payload:       append([]byte(nil), sol[idx][symLenHdr:symLenHdr+n]...),
+			Payload:       append([]byte(nil), sol[j][symLenHdr:symLenHdr+n]...),
 		})
 	}
 	gs.release()

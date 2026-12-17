@@ -148,12 +148,16 @@ func appendAck(b []byte, ranges []ackRange, delayUs uint64) []byte {
 }
 
 func parsePacket(p []byte) (uint64, []frame, error) {
-	r := &wireReader{b: p}
+	return parsePacketInto(p, nil)
+}
+
+func parsePacketInto(p []byte, dst []frame) (uint64, []frame, error) {
+	r := wireReader{b: p}
 	pn := r.uv()
 	if r.err != nil {
 		return 0, nil, r.err
 	}
-	var out []frame
+	out := dst[:0]
 	for len(r.b) > 0 && r.err == nil {
 		f := frame{typ: r.byte()}
 		switch f.typ {

@@ -42,11 +42,16 @@ const (
 )
 
 func (c *Conn) crStart(r *Resume) {
-	if r == nil || r.Bandwidth <= 0 || r.MinRTT <= 0 {
+	if r == nil {
+		return
+	}
+	if r.Seen > 0 || r.Loss > 0 {
+		c.tailRemembered(max(r.Seen, r.Loss))
+	}
+	if r.Bandwidth <= 0 || r.MinRTT <= 0 {
 		return
 	}
 	c.cr = careful{state: crRecon, hint: *r, outcome: "waiting"}
-	c.tailRemembered(max(r.Seen, r.Loss))
 }
 
 func (c *Conn) crCheck(now time.Time) {

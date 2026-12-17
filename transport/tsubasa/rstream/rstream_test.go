@@ -189,3 +189,154 @@ func TestStreamDatagramsAndTooLarge(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestResumeLossOnlyPriming(t *testing.T) {
+	c := newConn(Config{
+		Client: true,
+		Resume: &Resume{Seen: 0.16},
+	})
+	if c.PacketLoss() < 0.15 || c.PacketLoss() > 0.17 {
+		t.Fatalf("expected lossEWMA primed to ~0.16, got %v", c.PacketLoss())
+	}
+	if c.cr.state != crOff {
+		t.Fatalf("expected careful resume state crOff when Bandwidth==0, got %v", c.cr.state)
+	}
+}
+
+func TestMaxDataDropRecoveryOnLossyLink(t *testing.T) {
+	var cli, srv *Conn
+	var dropMu sync.Mutex
+	droppedMaxData := false
+
+	sendTo := func(target **Conn, interceptMaxData bool) func([]byte) error {
+		return func(p []byte) error {
+			if interceptMaxData {
+				if _, frames, err := parsePacket(p); err == nil {
+					hasMaxData := false
+					for _, f := range frames {
+						if f.typ == fMaxData {
+							hasMaxData = true
+							break
+						}
+					}
+					if hasMaxData {
+						dropMu.Lock()
+						first := !droppedMaxData
+						droppedMaxData = true
+						dropMu.Unlock()
+						if first {
+							// Drop the very first fMaxData packet to verify probe/copy recovery.
+							return nil
+						}
+					}
+				}
+			}
+			cp := append([]byte(nil), p...)
+			go func() {
+				if *target != nil {
+					(*target).Receive(cp)
+				}
+			}()
+			return nil
+		}
+	}
+
+	const win = 32 << 10
+	cli = New(Config{
+		Client:       true,
+		Send:         sendTo(&srv, true),
+		MaxPacket:    func() int { return 1200 },
+		StreamWindow: win,
+		ConnWindow:   win * 2,
+		InitialRTT:   15 * time.Millisecond,
+		Resume:       &Resume{Seen: 0.16},
+		TailRepair:   true,
+	})
+	srv = New(Config{
+		Client:       false,
+		Send:         sendTo(&cli, false),
+		MaxPacket:    func() int { return 1200 },
+		StreamWindow: win,
+		ConnWindow:   win * 2,
+		InitialRTT:   15 * time.Millisecond,
+		TailRepair:   true,
+	})
+	defer func() {
+		cli.Close()
+		srv.Close()
+		cli.Wait()
+		srv.Wait()
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Transfer 4x StreamWindow so the server relies on fMaxData window updates.
+	const totalBytes = 4 * win
+	payload := bytes.Repeat([]byte{0x5A}, totalBytes)
+	srvErr := make(chan error, 1)
+	go func() {
+		st, err := srv.Accept(ctx)
+		if err != nil {
+			srvErr <- err
+			return
+		}
+		defer st.Close()
+		if _, err := st.Write(payload); err != nil {
+			srvErr <- err
+			return
+		}
+		srvErr <- st.CloseWrite()
+	}()
+
+	st, err := cli.Open("download.test:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	got, err := io.ReadAll(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("downloaded %d bytes, want %d", len(got), len(payload))
+	}
+	if err := <-srvErr; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStreamSegHeadOutOfOrderDelivery(t *testing.T) {
+	c := newConn(Config{Client: true})
+	s := newStream(c, 1, "seg.test:80", true)
+	c.mu.Lock()
+	c.streams[1] = s
+	c.mu.Unlock()
+
+	const totalSegs = 200
+	chunk := []byte("01234567")
+	// Push out-of-order segments from index 1..totalSegs-1.
+	for i := 1; i < totalSegs; i++ {
+		c.onStreamData(s, uint64(i*len(chunk)), chunk, i == totalSegs-1)
+	}
+	if len(s.segs) != totalSegs-1 || s.segHead != 0 {
+		t.Fatalf("unexpected buffered segs=%d head=%d", len(s.segs), s.segHead)
+	}
+
+	// Deliver segment 0 to trigger full in-order drain and verify segs resets.
+	c.onStreamData(s, 0, chunk, false)
+	c.flushWakes()
+
+	if len(s.segs) != 0 || s.segHead != 0 {
+		t.Fatalf("expected segs drained cleanly, got len=%d head=%d", len(s.segs), s.segHead)
+	}
+	out := make([]byte, totalSegs*len(chunk))
+	n, err := io.ReadFull(s, out)
+	if err != nil || n != len(out) {
+		t.Fatalf("ReadFull: n=%d err=%v", n, err)
+	}
+	want := bytes.Repeat(chunk, totalSegs)
+	if !bytes.Equal(out, want) {
+		t.Fatal("reordered payload mismatch")
+	}
+}

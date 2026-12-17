@@ -82,6 +82,7 @@ type Client struct {
 	udpMu       sync.Mutex
 	udpLink     *Link
 	udpConns    []net.Conn
+	udpWriters  []*udpBatchWriter
 	udpReorder  *ReorderBuffer
 	udpReorderM sync.Mutex
 	udpCalib        *Calibrator
@@ -99,10 +100,14 @@ type Client struct {
 	tcpConn *StreamConn
 
 	// Reliable stream mux over UDP
-	streamMu  sync.Mutex
-	streams   *rstream.Conn
-	streamTk  uint32
-	streamRef atomic.Pointer[clientStreamRef]
+	streamMu   sync.Mutex
+	streams    *rstream.Conn
+	streamTk   uint32
+	streamRef  atomic.Pointer[clientStreamRef]
+	lastResume *rstream.Resume
+
+	txBufPool  sync.Pool
+	txSlabPool sync.Pool
 }
 
 type clientStreamRef struct {
@@ -142,6 +147,18 @@ func NewClient(options ClientOptions) (*Client, error) {
 		keepalive:    options.Keepalive,
 		handler:      options.Handler,
 		stateUpdated: make(chan struct{}),
+		txBufPool: sync.Pool{
+			New: func() any {
+				b := make([]byte, 0, 2048)
+				return &b
+			},
+		},
+		txSlabPool: sync.Pool{
+			New: func() any {
+				b := make([]byte, 0, 64*1600)
+				return &b
+			},
+		},
 	}
 	return c, nil
 }
@@ -240,6 +257,7 @@ func (c *Client) closeCurrentTransport() {
 	c.udpMu.Lock()
 	conns := c.udpConns
 	c.udpConns = nil
+	c.udpWriters = nil
 	c.udpLink = nil
 	c.udpMu.Unlock()
 	for _, conn := range conns {
@@ -588,10 +606,16 @@ func (c *Client) runUDPSession(connectTimeout time.Duration) (bool, error) {
 		})
 	}
 
+	writers := make([]*udpBatchWriter, len(conns))
+	for i, pc := range conns {
+		writers[i] = newUDPBatchWriter(pc)
+	}
+
 	now := time.Now().UnixNano()
 	c.udpMu.Lock()
 	c.udpLink = l
 	c.udpConns = conns
+	c.udpWriters = writers
 	c.udpReorder = rb
 	c.udpCalib = cal
 	haveCalib, calWin, calMaxWire := c.haveCalib, c.calWin, c.calMaxWire
@@ -700,6 +724,7 @@ func (c *Client) runUDPSession(connectTimeout time.Duration) (bool, error) {
 	c.udpMu.Lock()
 	c.udpLink = nil
 	c.udpConns = nil
+	c.udpWriters = nil
 	c.udpReorder = nil
 	c.udpCalib = nil
 	c.udpMu.Unlock()
@@ -731,6 +756,7 @@ func (c *Client) pumpUDPWire(ctx context.Context, conn net.Conn, conns []net.Con
 	stopCancel := context.AfterFunc(ctx, func() { _ = conn.SetReadDeadline(time.Now()) })
 	defer stopCancel()
 
+	rxBuf := make([]byte, 0, maxDatagram)
 	if br := newUDPBatchReader(conn); br != nil {
 		for {
 			n, err := br.readBatch()
@@ -740,14 +766,15 @@ func (c *Client) pumpUDPWire(ctx context.Context, conn net.Conn, conns []net.Con
 				}
 				return err
 			}
+			now := time.Now()
 			decoded := false
 			for i := 0; i < n; i++ {
-				if c.handleUDPDatagram(br.packet(i), conns, l, rb, cal) {
+				if c.handleUDPDatagram(&rxBuf, br.packet(i), now, conns, l, rb, cal) {
 					decoded = true
 				}
 			}
 			if decoded {
-				c.udpLastRX.Store(time.Now().UnixNano())
+				c.udpLastRX.Store(now.UnixNano())
 			}
 		}
 	}
@@ -761,18 +788,20 @@ func (c *Client) pumpUDPWire(ctx context.Context, conn net.Conn, conns []net.Con
 			}
 			return err
 		}
-		if c.handleUDPDatagram(buf[:n], conns, l, rb, cal) {
-			c.udpLastRX.Store(time.Now().UnixNano())
+		now := time.Now()
+		if c.handleUDPDatagram(&rxBuf, buf[:n], now, conns, l, rb, cal) {
+			c.udpLastRX.Store(now.UnixNano())
 		}
 	}
 }
 
-func (c *Client) handleUDPDatagram(raw []byte, conns []net.Conn, l *Link, rb *ReorderBuffer, cal *Calibrator) bool {
+func (c *Client) handleUDPDatagram(rxBuf *[]byte, raw []byte, now time.Time, conns []net.Conn, l *Link, rb *ReorderBuffer, cal *Calibrator) bool {
 	pkt, err := c.unwrapUDP(raw)
 	if err != nil {
 		return false
 	}
-	evs, err := l.Decode(pkt)
+	evs, _, nextBuf, err := l.DecodeOnInto(*rxBuf, pkt, now, c.onStreamRaw)
+	*rxBuf = nextBuf
 	if err != nil {
 		return false
 	}
@@ -1188,6 +1217,7 @@ func (c *Client) streamConn() *rstream.Conn {
 		select {
 		case <-c.streams.Done():
 			c.streams.Wait()
+			c.saveStreamResumeLocked(c.streams)
 			c.streams = nil
 			c.streamRef.Store(nil)
 		default:
@@ -1200,19 +1230,33 @@ func (c *Client) streamConn() *rstream.Conn {
 	}
 	token := binary.BigEndian.Uint32(tb[:])
 	var initRTT time.Duration
+	var linkLoss float64
 	c.udpMu.Lock()
 	if c.udpLink != nil {
 		initRTT = c.udpLink.MinRTT()
+		linkLoss = c.udpLink.Loss()
 	}
 	c.udpMu.Unlock()
 	if initRTT == 0 {
 		initRTT = time.Duration(c.udpHandshakeRTT.Load())
 	}
+	var resumeCopy *rstream.Resume
+	if c.lastResume != nil {
+		r := *c.lastResume
+		if linkLoss > r.Seen {
+			r.Seen = linkLoss
+		}
+		resumeCopy = &r
+	} else if linkLoss > 0 {
+		resumeCopy = &rstream.Resume{Seen: linkLoss}
+	}
 	conn := rstream.New(rstream.Config{
 		Client:      true,
 		Send:        func(p []byte) error { return c.sendStream(token, p) },
+		SendBatch:   func(pkts [][]byte) error { return c.sendStreamBatch(token, pkts) },
 		MaxPacket:   c.maxStreamPacket,
 		InitialRTT:  initRTT,
+		Resume:      resumeCopy,
 		IdleTimeout: streamIdle,
 		Keepalive:   streamKeepalive,
 		TailRepair:  !c.cfg.NoTailRepair,
@@ -1222,6 +1266,21 @@ func (c *Client) streamConn() *rstream.Conn {
 	c.streamTk = token
 	c.streamRef.Store(&clientStreamRef{conn: conn, token: token})
 	return conn
+}
+
+func (c *Client) saveStreamResumeLocked(cs *rstream.Conn) {
+	st := cs.Stats()
+	r := &rstream.Resume{
+		Bandwidth: st.Bandwidth,
+		MinRTT:    st.MinRTT,
+		Seen:      st.PacketLoss,
+	}
+	if st.Loss >= 0 {
+		r.Loss = st.Loss
+	}
+	if r.Bandwidth > 0 || r.MinRTT > 0 || r.Loss > 0 || r.Seen > 0 {
+		c.lastResume = r
+	}
 }
 
 func (c *Client) logf(format string, args ...any) {
@@ -1248,16 +1307,126 @@ func (c *Client) sendStream(token uint32, p []byte) error {
 	if l == nil || len(conns) == 0 {
 		return ErrNoStreams
 	}
-	w, err := l.EncodeStream(token, p)
+	headroom := 0
+	if c.obf != nil {
+		headroom = ObfsOverhead
+	}
+	bp := c.txBufPool.Get().(*[]byte)
+	wire, path, err := l.EncodeStreamInto(*bp, headroom, token, p)
 	if err != nil {
+		c.txBufPool.Put(bp)
 		return err
 	}
-	return c.udpWriteLink(conns, l, w)
+	*bp = wire[:0]
+	if c.obf != nil {
+		wire = c.obf.WrapInPlace(wire)
+	}
+	idx := 0
+	if int(path) < len(conns) {
+		idx = int(path)
+	}
+	c.udpLastTX.Store(time.Now().UnixNano())
+	_, err = conns[idx].Write(wire)
+	c.txBufPool.Put(bp)
+	return err
+}
+
+func (c *Client) sendStreamBatch(token uint32, pkts [][]byte) error {
+	if len(pkts) == 0 {
+		return nil
+	}
+	c.udpMu.Lock()
+	l := c.udpLink
+	conns := c.udpConns
+	writers := c.udpWriters
+	c.udpMu.Unlock()
+	if l == nil || len(conns) == 0 {
+		return ErrNoStreams
+	}
+	headroom := 0
+	if c.obf != nil {
+		headroom = ObfsOverhead
+	}
+	sp := c.txSlabPool.Get().(*[]byte)
+	slab := *sp
+	est := len(pkts) * 1600
+	if cap(slab) < est {
+		slab = make([]byte, est)
+	} else {
+		slab = slab[:cap(slab)]
+	}
+	wires := make([][]byte, 0, len(pkts))
+	paths := make([]int, 0, len(pkts))
+	off := 0
+	var firstErr error
+	for _, p := range pkts {
+		var dst []byte
+		rem := len(slab) - off
+		usedSlab := rem >= headroom+len(p)+128
+		if usedSlab {
+			dst = slab[off:off]
+		}
+		w, path, err := l.EncodeStreamInto(dst, headroom, token, p)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if usedSlab && len(w) > 0 && &w[0] == &slab[off] {
+			off += len(w)
+		}
+		if c.obf != nil {
+			w = c.obf.WrapInPlace(w)
+		}
+		idx := 0
+		if int(path) < len(conns) {
+			idx = int(path)
+		}
+		wires = append(wires, w)
+		paths = append(paths, idx)
+	}
+	if len(wires) == 0 {
+		*sp = slab[:0]
+		c.txSlabPool.Put(sp)
+		return firstErr
+	}
+	c.udpLastTX.Store(time.Now().UnixNano())
+	start := 0
+	for start < len(wires) {
+		pIdx := paths[start]
+		end := start + 1
+		for end < len(wires) && paths[end] == pIdx {
+			end++
+		}
+		batch := wires[start:end]
+		if pIdx < len(writers) && writers[pIdx] != nil {
+			if err := writers[pIdx].writeBatch(batch, nil); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		} else {
+			conn := conns[pIdx]
+			for _, w := range batch {
+				if _, err := conn.Write(w); err != nil && firstErr == nil {
+					firstErr = err
+					break
+				}
+			}
+		}
+		start = end
+	}
+	*sp = slab[:0]
+	c.txSlabPool.Put(sp)
+	return firstErr
 }
 
 func (c *Client) onStream(ev Event) {
-	if ref := c.streamRef.Load(); ref != nil && ref.token == ev.Token {
-		ref.conn.Receive(ev.Data)
+	c.onStreamRaw(ev.Token, ev.Data)
+}
+
+func (c *Client) onStreamRaw(token uint32, data []byte) {
+	if ref := c.streamRef.Load(); ref != nil && ref.token == token {
+		ref.conn.Receive(data)
 	}
 }
 
@@ -1276,6 +1445,9 @@ func (c *Client) streamsAfterHandshake() {
 	if !ok {
 		cs.Close()
 		cs.Wait()
+		c.streamMu.Lock()
+		c.saveStreamResumeLocked(cs)
+		c.streamMu.Unlock()
 		return
 	}
 	cs.Ping()
@@ -1290,6 +1462,9 @@ func (c *Client) closeStreams() {
 	if cs != nil {
 		cs.Close()
 		cs.Wait()
+		c.streamMu.Lock()
+		c.saveStreamResumeLocked(cs)
+		c.streamMu.Unlock()
 	}
 }
 

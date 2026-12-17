@@ -12,7 +12,7 @@ import (
 )
 
 const (
-	batchReadCount   = 32
+	batchReadCount   = 64
 	batchReadBufSize = 4096
 )
 
@@ -22,7 +22,7 @@ type udpBatchWriter struct {
 	pool sync.Pool
 }
 
-func newUDPBatchWriter(conn net.PacketConn) *udpBatchWriter {
+func newUDPBatchWriter(conn any) *udpBatchWriter {
 	c, ok := common.Cast[*net.UDPConn](conn)
 	if !ok {
 		return nil
@@ -112,4 +112,8 @@ func (r *udpBatchReader) readBatch() (int, error) {
 
 func (r *udpBatchReader) packet(i int) []byte {
 	return r.msgs[i].Buffers[0][:r.msgs[i].N]
+}
+
+func (r *udpBatchReader) addr(i int) net.Addr {
+	return r.msgs[i].Addr
 }

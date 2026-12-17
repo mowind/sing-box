@@ -438,25 +438,48 @@ func (l *Link) MaxStreamPayload() int {
 }
 
 func (l *Link) EncodeStream(token uint32, pkt []byte) ([]byte, error) {
+	b, _, err := l.EncodeStreamInto(nil, 0, token, pkt)
+	return b, err
+}
+
+// EncodeStreamInto encodes and seals a TypeStream packet into dst (growing if needed),
+// leaving headroom bytes free at the start of the returned slice.
+func (l *Link) EncodeStreamInto(dst []byte, headroom int, token uint32, pkt []byte) ([]byte, uint8, error) {
 	if l.PQPending() {
-		return nil, ErrNotReady
+		return nil, 0, ErrNotReady
 	}
 	p := l.streamParams()
-	chunks, err := p.Plan(len(pkt))
-	if err != nil {
-		return nil, err
+	padTo, ok := p.PlanSingle(len(pkt))
+	if !ok {
+		if _, err := p.Plan(len(pkt)); err != nil {
+			return nil, 0, err
+		}
+		return nil, 0, fmt.Errorf("tsubasa: stream packet of %d B does not fit one datagram", len(pkt))
 	}
-	if len(chunks) != 1 || chunks[0].Frag {
-		return nil, fmt.Errorf("tsubasa: stream packet of %d B does not fit one datagram", len(pkt))
+	total := headroom + 12 + padTo + tagSize
+	var out []byte
+	if cap(dst) < total {
+		out = make([]byte, total)
+	} else {
+		out = dst[:total]
 	}
-	f, err := BuildStreamFrame(token, pkt, chunks[0].PadTo)
-	if err != nil {
-		return nil, err
+	inner := out[headroom+12 : headroom+12+padTo]
+	inner[0] = byte(TypeStream)
+	binary.BigEndian.PutUint16(inner[1:3], uint16(len(pkt)))
+	binary.BigEndian.PutUint32(inner[3:7], token)
+	copy(inner[StreamHdr:], pkt)
+	if padTo > StreamHdr+len(pkt) {
+		clear(inner[StreamHdr+len(pkt):])
 	}
+	now := time.Now()
 	if l.ps.multi.Load() {
-		l.ps.lastData.Store(time.Now().UnixNano())
+		l.ps.lastData.Store(now.UnixNano())
 	}
-	return l.sealOn(l.ps.pickSteady(), f), nil
+	path := l.ps.pickSteady()
+	sealed, ctr := l.sess.SealPathInPlace(out[headroom:], path, padTo)
+	l.paths[path].est.OnSend(ctr, len(sealed), now)
+	l.ps.noteSend(path, now)
+	return out[:total], path, nil
 }
 
 func (l *Link) tryEmbedLocked(gen uint32, idx uint16, inner []byte, p SizingParams, base, obfsOv int) ([]byte, bool) {
@@ -835,6 +858,22 @@ func (l *Link) DecodeOn(wire []byte) ([]Event, uint8, error) {
 	return evs, pk.Path, err
 }
 
+// DecodeOnInto decrypts wire into caller-owned rxBuf without holding l.decodeMu
+// during AEAD decryption, allowing concurrent receive loops across paths.
+// When onStream != nil, TypeStream frames invoke onStream directly with no Event slice allocation.
+func (l *Link) DecodeOnInto(rxBuf, wire []byte, now time.Time, onStream func(token uint32, data []byte)) ([]Event, uint8, []byte, error) {
+	var dst []byte
+	if rxBuf != nil {
+		dst = rxBuf[:0]
+	}
+	pl, pk, err := l.sess.OpenPacketInto(dst, wire)
+	if err != nil {
+		return nil, pk.Path, rxBuf, err
+	}
+	evs, err := l.postOpen(wire, pk, pl, now, onStream, true)
+	return evs, pk.Path, pl, err
+}
+
 func (l *Link) decode(wire []byte) ([]Event, PacketMeta, error) {
 	l.decodeMu.Lock()
 	defer l.decodeMu.Unlock()
@@ -847,26 +886,34 @@ func (l *Link) decode(wire []byte) ([]Event, PacketMeta, error) {
 		return nil, pk, err
 	}
 	l.rxBuf = pl
+	evs, err := l.postOpen(wire, pk, pl, time.Time{}, nil, false)
+	return evs, pk, err
+}
+
+func (l *Link) postOpen(wire []byte, pk PacketMeta, pl []byte, now time.Time, onStream func(token uint32, data []byte), lockRoute bool) ([]Event, error) {
 	f, perr := ParseFrame(pl)
 	if l.pq != nil {
 		isKEM := perr == nil && f.Type == TypeKEM
 		if isKEM != !pk.Upgraded {
-			return nil, pk, ErrFirstKeys
+			return nil, ErrFirstKeys
 		}
 		if isKEM {
 			if reply := l.pqHandle(f); len(reply) > 0 {
-				return []Event{{Type: EventReply, Reply: reply}}, pk, nil
+				return []Event{{Type: EventReply, Reply: reply}}, nil
 			}
-			return nil, pk, nil
+			return nil, nil
 		}
 		l.pq.confirm()
 	}
 	if len(wire) >= 12 {
+		if now.IsZero() {
+			now = time.Now()
+		}
 		ctr := binary.BigEndian.Uint64(wire[4:12])
 		l.rmu.Lock()
 		p := l.paths[pk.Path]
 		if p.pkts == 0 || ctr > p.high {
-			p.high, p.highAt = ctr, time.Now()
+			p.high, p.highAt = ctr, now
 		}
 		p.pkts++
 		p.bytes += uint64(len(wire))
@@ -878,14 +925,24 @@ func (l *Link) decode(wire []byte) ([]Event, PacketMeta, error) {
 		if perr == nil && l.ps.multi.Load() {
 			switch f.Type {
 			case TypeData, TypeFrag, TypeFecData, TypeFecDataR, TypeFecRepair, TypeStream:
-				l.ps.lastData.Store(time.Now().UnixNano())
+				l.ps.lastData.Store(now.UnixNano())
 			}
 		}
 	}
 	if perr != nil {
-		return nil, pk, perr
+		return nil, perr
 	}
-	return l.route(f), pk, nil
+	if f.Type == TypeStream && onStream != nil {
+		onStream(f.Token, append([]byte(nil), f.Data...))
+		return nil, nil
+	}
+	if lockRoute {
+		l.decodeMu.Lock()
+		evs := l.route(f)
+		l.decodeMu.Unlock()
+		return evs, nil
+	}
+	return l.route(f), nil
 }
 
 func (l *Link) route(f Frame) []Event {
