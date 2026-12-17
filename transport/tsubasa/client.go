@@ -13,6 +13,7 @@ import (
 
 	"github.com/sagernet/sing-box/common/tls"
 	"github.com/sagernet/sing-box/transport/tsubasa/rstream"
+	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
@@ -85,8 +86,8 @@ type Client struct {
 	udpReorder  *ReorderBuffer
 	udpReorderM sync.Mutex
 	udpCalib    *Calibrator
-	udpLastTX   time.Time
-	udpLastRX   time.Time
+	udpLastTX   atomic.Int64
+	udpLastRX   atomic.Int64
 	udpSesDone  chan struct{}
 
 	// Active TCP/TLS session state
@@ -95,9 +96,15 @@ type Client struct {
 	tcpConn *StreamConn
 
 	// Reliable stream mux over UDP
-	streamMu sync.Mutex
-	streams  *rstream.Conn
-	streamTk uint32
+	streamMu  sync.Mutex
+	streams   *rstream.Conn
+	streamTk  uint32
+	streamRef atomic.Pointer[clientStreamRef]
+}
+
+type clientStreamRef struct {
+	conn  *rstream.Conn
+	token uint32
 }
 
 func NewClient(options ClientOptions) (*Client, error) {
@@ -332,7 +339,7 @@ func (c *Client) wrapUDP(pkt []byte) []byte {
 
 func (c *Client) unwrapUDP(pkt []byte) ([]byte, error) {
 	if c.obf != nil {
-		return c.obf.Unwrap(pkt)
+		return c.obf.UnwrapInPlace(pkt)
 	}
 	return pkt, nil
 }
@@ -564,15 +571,15 @@ func (c *Client) runUDPSession(connectTimeout time.Duration) (bool, error) {
 		})
 	}
 
-	now := time.Now()
+	now := time.Now().UnixNano()
 	c.udpMu.Lock()
 	c.udpLink = l
 	c.udpConns = conns
 	c.udpReorder = rb
 	c.udpCalib = cal
-	c.udpLastTX = now
-	c.udpLastRX = now
 	c.udpMu.Unlock()
+	c.udpLastTX.Store(now)
+	c.udpLastRX.Store(now)
 
 	c.setReady(true, nil)
 	c.streamsAfterHandshake()
@@ -589,7 +596,7 @@ func (c *Client) runUDPSession(connectTimeout time.Duration) (bool, error) {
 		wg.Add(1)
 		go func(pid int, conn net.Conn) {
 			defer wg.Done()
-			if err := c.pumpUDPWire(sesCtx, conn, l, cal); err != nil && sesCtx.Err() == nil {
+			if err := c.pumpUDPWire(sesCtx, conn, conns, l, rb, cal); err != nil && sesCtx.Err() == nil {
 				select {
 				case errs <- err:
 				default:
@@ -661,9 +668,7 @@ func (c *Client) runUDPSession(connectTimeout time.Duration) (bool, error) {
 }
 
 func (c *Client) udpWrite(conn net.Conn, sealed []byte) (int, error) {
-	c.udpMu.Lock()
-	c.udpLastTX = time.Now()
-	c.udpMu.Unlock()
+	c.udpLastTX.Store(time.Now().UnixNano())
 	return conn.Write(c.wrapUDP(sealed))
 }
 
@@ -682,17 +687,15 @@ func (c *Client) udpWriteLink(conns []net.Conn, l *Link, sealed []byte) error {
 	return err
 }
 
-func (c *Client) pumpUDPWire(ctx context.Context, conn net.Conn, l *Link, cal *Calibrator) error {
+func (c *Client) pumpUDPWire(ctx context.Context, conn net.Conn, conns []net.Conn, l *Link, rb *ReorderBuffer, cal *Calibrator) error {
+	stopCancel := context.AfterFunc(ctx, func() { _ = conn.SetReadDeadline(time.Now()) })
+	defer stopCancel()
 	buf := make([]byte, maxDatagram)
 	for {
-		if ctx.Err() != nil {
-			return nil
-		}
-		_ = conn.SetReadDeadline(time.Now().Add(time.Second))
 		n, err := conn.Read(buf)
 		if err != nil {
-			if isTimeoutErr(err) {
-				continue
+			if ctx.Err() != nil {
+				return nil
 			}
 			return err
 		}
@@ -704,15 +707,12 @@ func (c *Client) pumpUDPWire(ctx context.Context, conn net.Conn, l *Link, cal *C
 		if err != nil {
 			continue
 		}
-		c.udpMu.Lock()
-		c.udpLastRX = time.Now()
-		conns := c.udpConns
-		c.udpMu.Unlock()
+		c.udpLastRX.Store(time.Now().UnixNano())
 
 		for _, ev := range evs {
 			switch ev.Type {
 			case EventData:
-				c.deliverUDPInbound(ev)
+				c.deliverUDPInbound(rb, ev)
 			case EventProbe:
 				if cal != nil {
 					cal.OnProbe(ev.Gen, ev.ProbeSize)
@@ -743,11 +743,8 @@ func (c *Client) pumpUDPWire(ctx context.Context, conn net.Conn, l *Link, cal *C
 	}
 }
 
-func (c *Client) deliverUDPInbound(ev Event) {
+func (c *Client) deliverUDPInbound(rb *ReorderBuffer, ev Event) {
 	c.udpReorderM.Lock()
-	c.udpMu.Lock()
-	rb := c.udpReorder
-	c.udpMu.Unlock()
 	var pkts [][]byte
 	if rb != nil && ev.Ordered {
 		now := time.Now()
@@ -867,9 +864,8 @@ func (c *Client) keepaliveAndFailoverLoop(ctx context.Context, conn net.Conn, l 
 		case <-ctx.Done():
 			return nil
 		case now := <-t.C:
-			c.udpMu.Lock()
-			lastTX, lastRX := c.udpLastTX, c.udpLastRX
-			c.udpMu.Unlock()
+			lastTX := time.Unix(0, c.udpLastTX.Load())
+			lastRX := time.Unix(0, c.udpLastRX.Load())
 			if now.Sub(lastKA) >= c.keepalive {
 				lastKA = now
 				_, _ = c.udpWrite(conn, l.Keepalive())
@@ -1131,6 +1127,7 @@ func (c *Client) streamConn() *rstream.Conn {
 		case <-c.streams.Done():
 			c.streams.Wait()
 			c.streams = nil
+			c.streamRef.Store(nil)
 		default:
 			return c.streams
 		}
@@ -1158,6 +1155,7 @@ func (c *Client) streamConn() *rstream.Conn {
 	})
 	c.streams = conn
 	c.streamTk = token
+	c.streamRef.Store(&clientStreamRef{conn: conn, token: token})
 	return conn
 }
 
@@ -1193,12 +1191,8 @@ func (c *Client) sendStream(token uint32, p []byte) error {
 }
 
 func (c *Client) onStream(ev Event) {
-	c.streamMu.Lock()
-	cs := c.streams
-	tk := c.streamTk
-	c.streamMu.Unlock()
-	if cs != nil && tk == ev.Token {
-		cs.Receive(ev.Data)
+	if ref := c.streamRef.Load(); ref != nil && ref.token == ev.Token {
+		ref.conn.Receive(ev.Data)
 	}
 }
 
@@ -1208,6 +1202,7 @@ func (c *Client) streamsAfterHandshake() {
 	cs := c.streams
 	if cs != nil && !ok {
 		c.streams = nil
+		c.streamRef.Store(nil)
 	}
 	c.streamMu.Unlock()
 	if cs == nil {
@@ -1225,6 +1220,7 @@ func (c *Client) closeStreams() {
 	c.streamMu.Lock()
 	cs := c.streams
 	c.streams = nil
+	c.streamRef.Store(nil)
 	c.streamMu.Unlock()
 	if cs != nil {
 		cs.Close()
@@ -1232,15 +1228,24 @@ func (c *Client) closeStreams() {
 	}
 }
 
-func setUDPSocketBuffers(conn net.Conn) {
-	type bufSetter interface {
+func setUDPSocketBuffers(conn any) {
+	type udpSocketBufferSetter interface {
 		SetReadBuffer(bytes int) error
 		SetWriteBuffer(bytes int) error
 	}
-	const sockBuf = 4 << 20
-	if s, ok := conn.(bufSetter); ok {
-		_ = s.SetReadBuffer(sockBuf)
-		_ = s.SetWriteBuffer(sockBuf)
+	s, ok := common.Cast[udpSocketBufferSetter](conn)
+	if !ok {
+		return
+	}
+	growSocketBuffer(s.SetReadBuffer)
+	growSocketBuffer(s.SetWriteBuffer)
+}
+
+func growSocketBuffer(setFn func(int) error) {
+	for _, size := range []int{8 << 20, 4 << 20, 2 << 20, 1 << 20, 512 << 10} {
+		if setFn(size) == nil {
+			return
+		}
 	}
 }
 

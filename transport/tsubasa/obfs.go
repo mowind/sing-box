@@ -91,6 +91,17 @@ func (o *Obfuscator) Unwrap(pkt []byte) ([]byte, error) {
 	return out, nil
 }
 
+// UnwrapInPlace decrypts pkt in place and returns the inner payload subslice.
+func (o *Obfuscator) UnwrapInPlace(pkt []byte) ([]byte, error) {
+	if len(pkt) < ObfsOverhead {
+		return nil, errors.New("tsubasa: obfuscated datagram shorter than header")
+	}
+	nonce := pkt[obfsPrefixLen:ObfsOverhead]
+	body := pkt[ObfsOverhead:]
+	o.xor(nonce, body, body)
+	return body, nil
+}
+
 func (o *Obfuscator) PeekSID(pkt []byte) (sid uint32, ok bool) {
 	if len(pkt) < ObfsOverhead+4 {
 		return 0, false

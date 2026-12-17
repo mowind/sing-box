@@ -179,6 +179,11 @@ type streamKey struct {
 	token uint32
 }
 
+type serverUDPSink struct {
+	conn  net.PacketConn
+	batch *udpBatchWriter
+}
+
 type Server struct {
 	ctx     context.Context
 	cancel  context.CancelFunc
@@ -188,7 +193,7 @@ type Server struct {
 	handler ServerHandler
 
 	mu       sync.Mutex
-	udpConn  net.PacketConn
+	udpSink  atomic.Pointer[serverUDPSink]
 	sessions map[uint32]*serverSession
 	hints    map[netip.AddrPort]int
 
@@ -303,8 +308,9 @@ func (s *Server) Close() error {
 	s.closedOnce.Do(func() {
 		s.cancel()
 		s.mu.Lock()
-		if s.udpConn != nil {
-			_ = s.udpConn.Close()
+		sink := s.udpSink.Swap(nil)
+		if sink != nil {
+			_ = sink.conn.Close()
 		}
 		sessions := make([]*serverSession, 0, len(s.sessions))
 		for _, ss := range s.sessions {
@@ -417,9 +423,16 @@ func (s *Server) WritePacketBuffers(packetBuffers []*buf.Buffer, _ bool) error {
 
 // ServePacketConn runs the UDP receive and session management loops until ctx is cancelled.
 func (s *Server) ServePacketConn(ctx context.Context, conn net.PacketConn) error {
-	s.mu.Lock()
-	s.udpConn = conn
-	s.mu.Unlock()
+	setUDPSocketBuffers(conn)
+	s.udpSink.Store(&serverUDPSink{
+		conn:  conn,
+		batch: newUDPBatchWriter(conn),
+	})
+
+	stopCancel := context.AfterFunc(ctx, func() { _ = conn.SetReadDeadline(time.Now()) })
+	defer stopCancel()
+	stopSrv := context.AfterFunc(s.ctx, func() { _ = conn.SetReadDeadline(time.Now()) })
+	defer stopSrv()
 
 	s.sessionWg.Add(1)
 	go func() {
@@ -429,15 +442,8 @@ func (s *Server) ServePacketConn(ctx context.Context, conn net.PacketConn) error
 
 	buf := make([]byte, maxDatagram)
 	for {
-		if ctx.Err() != nil || s.ctx.Err() != nil {
-			return nil
-		}
-		_ = conn.SetReadDeadline(time.Now().Add(time.Second))
 		n, addr, err := conn.ReadFrom(buf)
 		if err != nil {
-			if isTimeoutErr(err) {
-				continue
-			}
 			if ctx.Err() != nil || s.ctx.Err() != nil {
 				return nil
 			}
@@ -452,14 +458,14 @@ func (s *Server) ServePacketConn(ctx context.Context, conn net.PacketConn) error
 			}
 			pkt, key = inner, k
 		}
-		s.handleUDPPacket(ctx, append([]byte(nil), pkt...), addr, key)
+		s.handleUDPPacket(ctx, pkt, addr, key)
 	}
 }
 
 func (s *Server) unwrapUDP(pkt []byte, addr net.Addr) (inner []byte, key int, ok bool) {
 	ks := s.keys.keys
 	if len(ks) == 1 {
-		inner, err := ks[0].obf.Unwrap(pkt)
+		inner, err := ks[0].obf.UnwrapInPlace(pkt)
 		return inner, 0, err == nil
 	}
 	fits := func(i int) bool {
@@ -511,7 +517,7 @@ func (s *Server) unwrapUDP(pkt []byte, addr net.Addr) (inner []byte, key int, ok
 		s.hints[from] = key
 		s.mu.Unlock()
 	}
-	inner, err := ks[key].obf.Unwrap(pkt)
+	inner, err := ks[key].obf.UnwrapInPlace(pkt)
 	return inner, key, err == nil
 }
 
@@ -519,13 +525,11 @@ func (s *Server) writeUDPTo(ss *serverSession, wire []byte, addr net.Addr) (int,
 	if ss.key.obf != nil {
 		wire = ss.key.obf.Wrap(wire)
 	}
-	s.mu.Lock()
-	conn := s.udpConn
-	s.mu.Unlock()
-	if conn == nil {
+	sink := s.udpSink.Load()
+	if sink == nil {
 		return 0, net.ErrClosed
 	}
-	return conn.WriteTo(wire, addr)
+	return sink.conn.WriteTo(wire, addr)
 }
 
 func (s *Server) handleUDPPacket(ctx context.Context, pkt []byte, addr net.Addr, key int) {
@@ -536,11 +540,8 @@ func (s *Server) handleUDPPacket(ctx context.Context, pkt []byte, addr net.Addr,
 				if sk.obf != nil {
 					resp = sk.obf.Wrap(resp)
 				}
-				s.mu.Lock()
-				conn := s.udpConn
-				s.mu.Unlock()
-				if conn != nil {
-					_, _ = conn.WriteTo(resp, addr)
+				if sink := s.udpSink.Load(); sink != nil {
+					_, _ = sink.conn.WriteTo(resp, addr)
 				}
 			}
 			return
@@ -942,6 +943,7 @@ func (s *Server) newServerStreams(ctx context.Context, k streamKey, ss *serverSe
 	st.conn = rstream.New(rstream.Config{
 		Client:      false,
 		Send:        func(p []byte) error { return s.sendStream(st, token, p) },
+		SendBatch:   func(pkts [][]byte) error { return s.sendStreamBatch(st, token, pkts) },
 		MaxPacket:   func() int { return st.cur.Load().link.MaxStreamPayload() },
 		InitialRTT:  ss.link.MinRTT(),
 		IdleTimeout: streamIdle,
@@ -976,6 +978,49 @@ func (s *Server) sendStream(st *serverStreams, token uint32, p []byte) error {
 	}
 	_, err = s.writeUDPTo(ss, w, peer)
 	return err
+}
+
+func (s *Server) sendStreamBatch(st *serverStreams, token uint32, pkts [][]byte) error {
+	sink := s.udpSink.Load()
+	if sink == nil {
+		return net.ErrClosed
+	}
+	ss := st.cur.Load()
+	ss.touch(0, nil)
+	peer, _ := ss.snapshot()
+	if peer == nil {
+		return net.ErrClosed
+	}
+	wires := make([][]byte, 0, len(pkts))
+	var firstErr error
+	for _, p := range pkts {
+		w, err := ss.link.EncodeStream(token, p)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if ss.key.obf != nil {
+			w = ss.key.obf.Wrap(w)
+		}
+		wires = append(wires, w)
+	}
+	if len(wires) == 0 {
+		return firstErr
+	}
+	if sink.batch != nil {
+		if err := sink.batch.writeBatch(wires, peer); err != nil {
+			return err
+		}
+		return firstErr
+	}
+	for _, w := range wires {
+		if _, err := sink.conn.WriteTo(w, peer); err != nil {
+			return err
+		}
+	}
+	return firstErr
 }
 
 func (s *Server) acceptStreams(ctx context.Context, k streamKey, st *serverStreams) {

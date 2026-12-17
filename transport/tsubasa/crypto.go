@@ -257,6 +257,11 @@ func (s *Session) Open(wire []byte) ([]byte, error) {
 }
 
 func (s *Session) OpenPacket(wire []byte) ([]byte, PacketMeta, error) {
+	return s.OpenPacketInto(nil, wire)
+}
+
+// OpenPacketInto decrypts wire, appending plaintext to dst[:0], avoiding allocation when dst has enough capacity.
+func (s *Session) OpenPacketInto(dst, wire []byte) ([]byte, PacketMeta, error) {
 	if len(wire) < 12+tagSize {
 		return nil, PacketMeta{}, ErrShort
 	}
@@ -275,7 +280,7 @@ func (s *Session) OpenPacket(wire []byte) ([]byte, PacketMeta, error) {
 	if k == nil || pk.Path >= MaxPaths {
 		return nil, PacketMeta{}, ErrAuth
 	}
-	pt, err := k.recv.Open(nil, nonceFor(ctr), wire[12:], wire[0:12])
+	pt, err := k.recv.Open(dst[:0], nonceFor(ctr), wire[12:], wire[0:12])
 	if err != nil {
 		return nil, PacketMeta{}, ErrAuth
 	}

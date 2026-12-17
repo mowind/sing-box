@@ -102,6 +102,7 @@ type Link struct {
 	re   *Reassembler
 
 	decodeMu sync.Mutex
+	rxBuf    []byte
 
 	pmu          sync.RWMutex
 	p            SizingParams
@@ -837,10 +838,15 @@ func (l *Link) DecodeOn(wire []byte) ([]Event, uint8, error) {
 func (l *Link) decode(wire []byte) ([]Event, PacketMeta, error) {
 	l.decodeMu.Lock()
 	defer l.decodeMu.Unlock()
-	pl, pk, err := l.sess.OpenPacket(wire)
+	var dst []byte
+	if l.rxBuf != nil {
+		dst = l.rxBuf[:0]
+	}
+	pl, pk, err := l.sess.OpenPacketInto(dst, wire)
 	if err != nil {
 		return nil, pk, err
 	}
+	l.rxBuf = pl
 	f, perr := ParseFrame(pl)
 	if l.pq != nil {
 		isKEM := perr == nil && f.Type == TypeKEM

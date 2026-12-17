@@ -125,6 +125,12 @@ func TestObfsModesAndPeekSID(t *testing.T) {
 		t.Fatalf("obfs none unwrap failed: %v", err)
 	}
 
+	wTLSInPlace := append([]byte(nil), wTLS...)
+	rawInPlace, err := oTLS.UnwrapInPlace(wTLSInPlace)
+	if err != nil || !bytes.Equal(rawInPlace, pkt) {
+		t.Fatalf("UnwrapInPlace failed: %v", err)
+	}
+
 	wrong := NewObfuscator(DerivePSKCached("other"), ObfsModeTLS)
 	if bad, err := wrong.Unwrap(wTLS); err == nil && bytes.Equal(bad, pkt) {
 		t.Fatal("wrong PSK unwrapped original plaintext")
@@ -388,5 +394,78 @@ func TestLinkPQAndReorderAndStreamConn(t *testing.T) {
 	}
 	if len(received) < 35 {
 		t.Fatalf("expected >=35 recovered packets under 15%% drop with FEC, got %d", len(received))
+	}
+}
+
+func TestDecodeBufferReuseSafety(t *testing.T) {
+	psk := DerivePSKCached("rxbuf-reuse-safety")
+	init, err := NewInitiator(psk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	init.Announce(DefaultCapabilities &^ CapPQ)
+	hello, err := init.Hello()
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, sSrv, err := NewResponder(psk).Accept(hello)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sCli, err := init.Finish(resp)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	lCli, err := NewLink(sCli, Window{}, DefaultWireMTU, PolicyAuto)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lSrv, err := NewLink(sSrv, Window{}, DefaultWireMTU, PolicyAuto)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	firstStream, err := lCli.EncodeStream(42, []byte("first-stream-packet"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondStream, err := lCli.EncodeStream(42, []byte("SECOND-OVERWRITE-PACKET"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	evs1, err := lSrv.Decode(firstStream)
+	if err != nil || len(evs1) != 1 || evs1[0].Type != EventStream {
+		t.Fatalf("decode first stream failed: %+v %v", evs1, err)
+	}
+	saved1 := evs1[0].Data
+
+	evs2, err := lSrv.Decode(secondStream)
+	if err != nil || len(evs2) != 1 || evs2[0].Type != EventStream {
+		t.Fatalf("decode second stream failed: %+v %v", evs2, err)
+	}
+	if string(saved1) != "first-stream-packet" {
+		t.Fatalf("decoded stream slice aliased rxBuf: got %q", saved1)
+	}
+
+	wires1, err := lCli.Encode([]byte("first-data-packet"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wires2, err := lCli.Encode([]byte("second-data-packet"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d1, err := lSrv.Decode(wires1[0])
+	if err != nil || len(d1) != 1 || d1[0].Type != EventData {
+		t.Fatalf("decode first data failed: %+v %v", d1, err)
+	}
+	savedData := d1[0].Data
+	if _, err := lSrv.Decode(wires2[0]); err != nil {
+		t.Fatal(err)
+	}
+	if string(savedData) != "first-data-packet" {
+		t.Fatalf("decoded data slice aliased rxBuf: got %q", savedData)
 	}
 }
