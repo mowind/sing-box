@@ -89,6 +89,9 @@ type Client struct {
 	udpLastTX       atomic.Int64
 	udpLastRX       atomic.Int64
 	udpHandshakeRTT atomic.Int64
+	haveCalib       bool
+	calWin          Window
+	calMaxWire      int
 	udpSesDone      chan struct{}
 
 	// Active TCP/TLS session state
@@ -566,14 +569,18 @@ func (c *Client) runUDPSession(connectTimeout time.Duration) (bool, error) {
 			if err != nil {
 				return err
 			}
-			_, err = c.udpWrite(conns[0], pl)
-			return err
+			return c.udpWriteLink(conns, l, pl)
 		}, func(win Window, maxWire int) {
 			if err := l.SetWindow(win, maxWire); err != nil {
 				c.logger.Warn("tsubasa: ignore invalid calibrated window: ", err)
 				return
 			}
-			if _, err := c.udpWrite(conns[0], l.EncodeShapeCfg(win, maxWire)); err != nil {
+			c.udpMu.Lock()
+			c.haveCalib = true
+			c.calWin = win
+			c.calMaxWire = maxWire
+			c.udpMu.Unlock()
+			if err := c.udpWriteLink(conns, l, l.EncodeShapeCfg(win, maxWire)); err != nil {
 				c.logger.Debug("tsubasa: send shapecfg: ", err)
 			}
 			c.logger.Info("tsubasa: calibrated window [", win.Lo, ",", win.Hi, "] wire_mtu ", maxWire)
@@ -586,17 +593,26 @@ func (c *Client) runUDPSession(connectTimeout time.Duration) (bool, error) {
 	c.udpConns = conns
 	c.udpReorder = rb
 	c.udpCalib = cal
+	haveCalib, calWin, calMaxWire := c.haveCalib, c.calWin, c.calMaxWire
 	c.udpMu.Unlock()
 	c.udpLastTX.Store(now)
 	c.udpLastRX.Store(now)
+
+	if haveCalib {
+		if err := l.SetWindow(calWin, calMaxWire); err != nil {
+			c.logger.Warn("tsubasa: replay calibrated window: ", err)
+		} else if err := c.udpWriteLink(conns, l, l.EncodeShapeCfg(calWin, calMaxWire)); err != nil {
+			c.logger.Debug("tsubasa: replay shapecfg: ", err)
+		}
+	}
 
 	c.setReady(true, nil)
 	c.streamsAfterHandshake()
 
 	// Send an initial keepalive / FEC config so the server knows our presence.
-	_, _ = c.udpWrite(conns[0], l.Keepalive())
+	_ = c.udpWriteLink(conns, l, l.Keepalive())
 	if c.cfg.FEC.Enabled {
-		_, _ = c.udpWrite(conns[0], l.EncodeFecCfg(c.cfg.FEC.minR(), 0))
+		_ = c.udpWriteLink(conns, l, l.EncodeFecCfg(c.cfg.FEC.minR(), 0))
 	}
 
 	var wg sync.WaitGroup
@@ -605,10 +621,24 @@ func (c *Client) runUDPSession(connectTimeout time.Duration) (bool, error) {
 		wg.Add(1)
 		go func(pid int, conn net.Conn) {
 			defer wg.Done()
-			if err := c.pumpUDPWire(sesCtx, conn, conns, l, rb, cal); err != nil && sesCtx.Err() == nil {
+			for {
+				err := c.pumpUDPWire(sesCtx, conn, conns, l, rb, cal)
+				if err == nil || sesCtx.Err() != nil {
+					return
+				}
+				if pid == 0 {
+					select {
+					case errs <- err:
+					default:
+					}
+					return
+				}
+				backoff := time.NewTimer(200 * time.Millisecond)
 				select {
-				case errs <- err:
-				default:
+				case <-backoff.C:
+				case <-sesCtx.Done():
+					backoff.Stop()
+					return
 				}
 			}
 		}(pathID, pc)
@@ -626,7 +656,7 @@ func (c *Client) runUDPSession(connectTimeout time.Duration) (bool, error) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			c.fecLoops(sesCtx, conns[0], l)
+			c.fecLoops(sesCtx, conns, l)
 		}()
 	}
 
@@ -647,7 +677,7 @@ func (c *Client) runUDPSession(connectTimeout time.Duration) (bool, error) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		if err := c.keepaliveAndFailoverLoop(sesCtx, conns[0], l); err != nil && sesCtx.Err() == nil {
+		if err := c.keepaliveAndFailoverLoop(sesCtx, conns, l); err != nil && sesCtx.Err() == nil {
 			select {
 			case errs <- err:
 			default:
@@ -796,7 +826,7 @@ func (c *Client) emitInboundPackets(pkts [][]byte) {
 	_ = c.handler.WriteInboundBuffers(buffers)
 }
 
-func (c *Client) fecLoops(ctx context.Context, conn net.Conn, l *Link) {
+func (c *Client) fecLoops(ctx context.Context, conns []net.Conn, l *Link) {
 	flushT := time.NewTicker(c.cfg.FEC.flushInterval())
 	adaptT := time.NewTicker(c.cfg.FEC.adaptInterval())
 	defer flushT.Stop()
@@ -816,17 +846,17 @@ func (c *Client) fecLoops(ctx context.Context, conn net.Conn, l *Link) {
 			return
 		case <-flushT.C:
 			for _, w := range l.Flush() {
-				_, _ = c.udpWrite(conn, w)
+				_ = c.udpWriteLink(conns, l, w)
 			}
 		case <-adaptT.C:
 			loss, symbols := l.InboundLossSample()
 			k := int(l.PeerGenerationSize() + 0.5)
 			r := c.cfg.FEC.redundancyFor(loss, symbols, k, c.cfg.FEC.minR())
 			ppm := int(loss * 1_000_000)
-			_, _ = c.udpWrite(conn, l.EncodeFecCfg(r, ppm))
+			_ = c.udpWriteLink(conns, l, l.EncodeFecCfg(r, ppm))
 		case <-harqC:
 			for _, w := range l.NackScan() {
-				_, _ = c.udpWrite(conn, w)
+				_ = c.udpWriteLink(conns, l, w)
 			}
 		}
 	}
@@ -862,7 +892,7 @@ func (c *Client) ackAndPathLoop(ctx context.Context, conns []net.Conn, l *Link) 
 	}
 }
 
-func (c *Client) keepaliveAndFailoverLoop(ctx context.Context, conn net.Conn, l *Link) error {
+func (c *Client) keepaliveAndFailoverLoop(ctx context.Context, conns []net.Conn, l *Link) error {
 	checkEvery := min(c.keepalive, time.Second)
 	t := time.NewTicker(checkEvery)
 	defer t.Stop()
@@ -877,7 +907,7 @@ func (c *Client) keepaliveAndFailoverLoop(ctx context.Context, conn net.Conn, l 
 			lastRX := time.Unix(0, c.udpLastRX.Load())
 			if now.Sub(lastKA) >= c.keepalive {
 				lastKA = now
-				_, _ = c.udpWrite(conn, l.Keepalive())
+				_ = c.udpWriteLink(conns, l, l.Keepalive())
 			}
 			if lastTX.After(lastRX) && now.Sub(lastRX) >= failover && now.Sub(lastTX) < failover {
 				return errors.New("tsubasa: inbound silence timeout, reconnecting")

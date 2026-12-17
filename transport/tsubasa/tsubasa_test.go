@@ -469,3 +469,55 @@ func TestDecodeBufferReuseSafety(t *testing.T) {
 		t.Fatalf("decoded data slice aliased rxBuf: got %q", savedData)
 	}
 }
+
+func TestUDPWriteLinkPathRouting(t *testing.T) {
+	psk := DerivePSKCached("path-routing-test")
+	init, err := NewInitiator(psk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	init.Announce(DefaultCapabilities &^ CapPQ)
+	hello, err := init.Hello()
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, _, err := NewResponder(psk).Accept(hello)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, err := init.Finish(resp)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cli := &Client{}
+	conns := make([]net.Conn, 3)
+	peers := make([]net.Conn, 3)
+	for i := range conns {
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		defer c2.Close()
+		conns[i], peers[i] = c1, c2
+	}
+
+	for path := 0; path < 3; path++ {
+		sealed := sess.SealPath(uint8(path), []byte{byte(TypeKeepalive)})
+		errCh := make(chan error, 1)
+		go func(w []byte) {
+			errCh <- cli.udpWriteLink(conns, nil, w)
+		}(sealed)
+
+		buf := make([]byte, 256)
+		_ = peers[path].SetReadDeadline(time.Now().Add(time.Second))
+		n, err := peers[path].Read(buf)
+		if err != nil {
+			t.Fatalf("path %d read failed: %v", path, err)
+		}
+		if !bytes.Equal(buf[:n], sealed) {
+			t.Fatalf("path %d packet mismatch", path)
+		}
+		if err := <-errCh; err != nil {
+			t.Fatalf("path %d write failed: %v", path, err)
+		}
+	}
+}
