@@ -1,0 +1,1247 @@
+package tsubasa
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"net"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/sagernet/sing-box/common/tls"
+	"github.com/sagernet/sing-box/transport/tsubasa/rstream"
+	"github.com/sagernet/sing/common/buf"
+	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/sagernet/sing/common/logger"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+)
+
+const (
+	handshakeTimeout       = 5 * time.Second
+	handshakeRetry         = 250 * time.Millisecond
+	pqTickInterval         = 250 * time.Millisecond
+	pqHandshakeTimeout     = 10 * time.Second
+	autoUDPTimeout         = 8 * time.Second
+	pathTick               = 10 * time.Millisecond
+	pathAckInterval        = 250 * time.Millisecond
+	streamHandshakeTimeout = 10 * time.Second
+	streamReconnectMin     = 200 * time.Millisecond
+	streamReconnectMax     = 5 * time.Second
+	streamIdle             = 2 * time.Minute
+	streamKeepalive        = 20 * time.Second
+	harqScanInterval       = 15 * time.Millisecond
+)
+
+type ClientHandler interface {
+	WriteInboundBuffers(packetBuffers []*buf.Buffer) error
+	FrontHeadroom() int
+}
+
+type ClientOptions struct {
+	Context     context.Context
+	Logger      logger.ContextLogger
+	Dialer      N.Dialer
+	Server      M.Socksaddr
+	TLSConfig   tls.Config
+	Transport   string // "udp" (default), "tcp", "auto"
+	Config      Config
+	Calibrate   bool
+	DiscoverMTU bool
+	Keepalive   time.Duration
+	Handler     ClientHandler
+}
+
+type Client struct {
+	ctx         context.Context
+	cancel      context.CancelFunc
+	logger      logger.ContextLogger
+	dialer      N.Dialer
+	server      M.Socksaddr
+	tlsConfig   tls.Config
+	transport   string
+	cfg         Config
+	obf         *Obfuscator
+	calibrate   bool
+	discoverMTU bool
+	keepalive   time.Duration
+	handler     ClientHandler
+
+	mu           sync.Mutex
+	suspended    bool
+	restarting   bool
+	ready        bool
+	lastError    error
+	stateUpdated chan struct{}
+	loopDone     chan struct{}
+
+	// Active UDP session state
+	udpMu       sync.Mutex
+	udpLink     *Link
+	udpConns    []net.Conn
+	udpReorder  *ReorderBuffer
+	udpReorderM sync.Mutex
+	udpCalib    *Calibrator
+	udpLastTX   time.Time
+	udpLastRX   time.Time
+	udpSesDone  chan struct{}
+
+	// Active TCP/TLS session state
+	tcpMu   sync.Mutex
+	tcpLink *Link
+	tcpConn *StreamConn
+
+	// Reliable stream mux over UDP
+	streamMu sync.Mutex
+	streams  *rstream.Conn
+	streamTk uint32
+}
+
+func NewClient(options ClientOptions) (*Client, error) {
+	if err := options.Config.Validate(); err != nil {
+		return nil, err
+	}
+	tp := options.Transport
+	if tp == "" {
+		tp = "udp"
+	}
+	switch tp {
+	case "udp", "tcp", "auto":
+	default:
+		return nil, E.New("tsubasa: invalid transport: ", tp)
+	}
+	if options.Keepalive <= 0 {
+		options.Keepalive = 15 * time.Second
+	}
+	ctx, cancel := context.WithCancel(options.Context)
+	c := &Client{
+		ctx:          ctx,
+		cancel:       cancel,
+		logger:       options.Logger,
+		dialer:       options.Dialer,
+		server:       options.Server,
+		tlsConfig:    options.TLSConfig,
+		transport:    tp,
+		cfg:          options.Config,
+		obf:          options.Config.newObfuscator(),
+		calibrate:    options.Calibrate,
+		discoverMTU:  options.DiscoverMTU,
+		keepalive:    options.Keepalive,
+		handler:      options.Handler,
+		stateUpdated: make(chan struct{}),
+	}
+	return c, nil
+}
+
+func (c *Client) Start() {
+	c.loopDone = make(chan struct{})
+	go c.run()
+}
+
+func (c *Client) Close() error {
+	c.cancel()
+	if c.loopDone != nil {
+		<-c.loopDone
+	}
+	c.closeStreams()
+	return nil
+}
+
+func (c *Client) Ready() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.ready
+}
+
+func (c *Client) WaitReady(ctx context.Context) error {
+	for {
+		c.mu.Lock()
+		if c.ready {
+			c.mu.Unlock()
+			return nil
+		}
+		if c.lastError != nil && c.suspended {
+			err := c.lastError
+			c.mu.Unlock()
+			return err
+		}
+		ch := c.stateUpdated
+		c.mu.Unlock()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-c.ctx.Done():
+			return c.ctx.Err()
+		}
+	}
+}
+
+func (c *Client) Suspend() {
+	c.mu.Lock()
+	if !c.suspended {
+		c.suspended = true
+		c.ready = false
+		c.notifyStateLocked()
+	}
+	c.mu.Unlock()
+	c.closeCurrentTransport()
+}
+
+func (c *Client) Resume() {
+	c.mu.Lock()
+	if c.suspended {
+		c.suspended = false
+		c.notifyStateLocked()
+	}
+	c.mu.Unlock()
+}
+
+func (c *Client) RestartSession() {
+	c.mu.Lock()
+	c.restarting = true
+	c.ready = false
+	c.notifyStateLocked()
+	c.mu.Unlock()
+	c.closeCurrentTransport()
+}
+
+func (c *Client) notifyStateLocked() {
+	close(c.stateUpdated)
+	c.stateUpdated = make(chan struct{})
+}
+
+func (c *Client) setReady(ready bool, err error) {
+	c.mu.Lock()
+	c.ready = ready
+	if err != nil {
+		c.lastError = err
+	} else if ready {
+		c.lastError = nil
+	}
+	c.notifyStateLocked()
+	c.mu.Unlock()
+}
+
+func (c *Client) closeCurrentTransport() {
+	c.udpMu.Lock()
+	conns := c.udpConns
+	c.udpConns = nil
+	c.udpLink = nil
+	c.udpMu.Unlock()
+	for _, conn := range conns {
+		_ = conn.Close()
+	}
+	c.tcpMu.Lock()
+	tc := c.tcpConn
+	c.tcpConn = nil
+	c.tcpLink = nil
+	c.tcpMu.Unlock()
+	if tc != nil {
+		_ = tc.Close()
+	}
+}
+
+func (c *Client) run() {
+	defer close(c.loopDone)
+	useTCP := c.transport == "tcp"
+	backoff := streamReconnectMin
+	for {
+		c.mu.Lock()
+		suspended := c.suspended
+		stateUpdated := c.stateUpdated
+		c.restarting = false
+		c.mu.Unlock()
+		if suspended {
+			select {
+			case <-stateUpdated:
+				continue
+			case <-c.ctx.Done():
+				return
+			}
+		}
+		if useTCP {
+			established, err := c.runTCPSession()
+			if c.ctx.Err() != nil {
+				return
+			}
+			c.setReady(false, err)
+			if err != nil {
+				c.logger.Error(E.Cause(err, "stream connection"))
+			}
+			if established {
+				backoff = streamReconnectMin
+			}
+			timer := time.NewTimer(backoff)
+			select {
+			case <-timer.C:
+			case <-stateUpdated:
+				timer.Stop()
+			case <-c.ctx.Done():
+				timer.Stop()
+				return
+			}
+			backoff = min(backoff*2, streamReconnectMax)
+			continue
+		}
+
+		var timeout time.Duration
+		if c.transport == "auto" {
+			timeout = autoUDPTimeout
+		}
+		established, err := c.runUDPSession(timeout)
+		if c.ctx.Err() != nil {
+			return
+		}
+		if !established && c.transport == "auto" {
+			c.logger.Info("UDP handshake timed out or failed, falling back to TCP/TLS transport")
+			c.closeStreams()
+			useTCP = true
+			backoff = streamReconnectMin
+			continue
+		}
+		c.setReady(false, err)
+		if err != nil {
+			c.logger.Error(E.Cause(err, "UDP session"))
+		}
+		if established {
+			backoff = streamReconnectMin
+		}
+		timer := time.NewTimer(backoff)
+		select {
+		case <-timer.C:
+		case <-stateUpdated:
+			timer.Stop()
+		case <-c.ctx.Done():
+			timer.Stop()
+			return
+		}
+		backoff = min(backoff*2, streamReconnectMax)
+	}
+}
+
+func (c *Client) wrapUDP(pkt []byte) []byte {
+	if c.obf != nil {
+		return c.obf.Wrap(pkt)
+	}
+	return pkt
+}
+
+func (c *Client) unwrapUDP(pkt []byte) ([]byte, error) {
+	if c.obf != nil {
+		return c.obf.Unwrap(pkt)
+	}
+	return pkt, nil
+}
+
+func (c *Client) dialUDPHandsake(ctx context.Context) (net.Conn, *Link, error) {
+	dialCtx, cancel := context.WithTimeout(ctx, handshakeTimeout)
+	defer cancel()
+	conn, err := c.dialer.DialContext(dialCtx, N.NetworkUDP, c.server)
+	if err != nil {
+		return nil, nil, err
+	}
+	setUDPSocketBuffers(conn)
+
+	type attempt struct {
+		init *Initiator
+		sent time.Time
+	}
+	var tries []attempt
+	end := time.Now().Add(handshakeTimeout)
+	wait := handshakeRetry
+	buf := make([]byte, 2048)
+
+	var sess *Session
+	for {
+		init, err := c.cfg.newInitiator()
+		if err != nil {
+			_ = conn.Close()
+			return nil, nil, err
+		}
+		hello, err := init.Hello()
+		if err != nil {
+			_ = conn.Close()
+			return nil, nil, err
+		}
+		now := time.Now()
+		if _, err := conn.Write(c.wrapUDP(hello)); err != nil {
+			_ = conn.Close()
+			return nil, nil, err
+		}
+		tries = append(tries, attempt{init: init, sent: now})
+		stepEnd := now.Add(wait)
+		if stepEnd.After(end) {
+			stepEnd = end
+		}
+		for time.Now().Before(stepEnd) {
+			if ctx.Err() != nil {
+				_ = conn.Close()
+				return nil, nil, ctx.Err()
+			}
+			_ = conn.SetReadDeadline(stepEnd)
+			n, err := conn.Read(buf)
+			if err != nil {
+				if isTimeoutErr(err) {
+					break
+				}
+				_ = conn.Close()
+				return nil, nil, err
+			}
+			pkt, err := c.unwrapUDP(buf[:n])
+			if err != nil {
+				continue
+			}
+			for j := len(tries) - 1; j >= 0; j-- {
+				s, err := tries[j].init.Finish(pkt)
+				if err == nil {
+					sess = s
+					break
+				}
+				var ve *VersionError
+				if errors.As(err, &ve) {
+					_ = conn.Close()
+					return nil, nil, ve
+				}
+			}
+			if sess != nil {
+				break
+			}
+		}
+		if sess != nil {
+			break
+		}
+		if !time.Now().Before(end) {
+			_ = conn.Close()
+			return nil, nil, errors.New("tsubasa: handshake timeout")
+		}
+		wait *= 2
+	}
+	_ = conn.SetReadDeadline(time.Time{})
+	l, err := c.cfg.newLink(sess)
+	if err != nil {
+		_ = conn.Close()
+		return nil, nil, err
+	}
+
+	if l.PQPending() {
+		if err := c.runUDPPQ(ctx, conn, l); err != nil {
+			_ = conn.Close()
+			return nil, nil, err
+		}
+	}
+	return conn, l, nil
+}
+
+func (c *Client) runUDPPQ(ctx context.Context, conn net.Conn, l *Link) error {
+	first, err := l.PQInitiate()
+	if err != nil {
+		return err
+	}
+	for _, w := range first {
+		if _, err := conn.Write(c.wrapUDP(w)); err != nil {
+			return err
+		}
+	}
+	deadline := time.Now().Add(pqHandshakeTimeout)
+	nextTick := time.Now().Add(pqTickInterval)
+	buf := make([]byte, maxDatagram)
+	for l.PQPending() {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err := l.PQErr(); err != nil {
+			return err
+		}
+		now := time.Now()
+		if !now.Before(deadline) {
+			return errors.New("tsubasa: post-quantum exchange timed out")
+		}
+		if !now.Before(nextTick) {
+			for _, w := range l.PQTick() {
+				_, _ = conn.Write(c.wrapUDP(w))
+			}
+			nextTick = now.Add(pqTickInterval)
+		}
+		rd := nextTick
+		if deadline.Before(rd) {
+			rd = deadline
+		}
+		_ = conn.SetReadDeadline(rd)
+		n, err := conn.Read(buf)
+		if err != nil {
+			if isTimeoutErr(err) {
+				continue
+			}
+			return err
+		}
+		pkt, err := c.unwrapUDP(buf[:n])
+		if err != nil {
+			continue
+		}
+		evs, err := l.Decode(pkt)
+		if err != nil {
+			continue
+		}
+		for _, ev := range evs {
+			if ev.Type == EventReply {
+				for _, w := range ev.Reply {
+					_, _ = conn.Write(c.wrapUDP(w))
+				}
+			}
+		}
+	}
+	_ = conn.SetReadDeadline(time.Time{})
+	return nil
+}
+
+func (c *Client) runUDPSession(connectTimeout time.Duration) (bool, error) {
+	dialCtx := c.ctx
+	var cancelDial context.CancelFunc
+	if connectTimeout > 0 {
+		dialCtx, cancelDial = context.WithTimeout(c.ctx, connectTimeout)
+	}
+	conn0, l, err := c.dialUDPHandsake(dialCtx)
+	if cancelDial != nil {
+		cancelDial()
+	}
+	if err != nil {
+		return false, err
+	}
+
+	conns := []net.Conn{conn0}
+	if nPaths := c.cfg.paths(); nPaths > 1 {
+		target := c.server
+		if ua, ok := conn0.RemoteAddr().(*net.UDPAddr); ok {
+			target = M.SocksaddrFromNet(ua)
+		}
+		for i := 1; i < nPaths; i++ {
+			pc, perr := c.dialer.DialContext(c.ctx, N.NetworkUDP, target)
+			if perr != nil {
+				break
+			}
+			setUDPSocketBuffers(pc)
+			conns = append(conns, pc)
+		}
+		if len(conns) > 1 {
+			l.OpenPaths(len(conns))
+		}
+	}
+
+	sesCtx, sesCancel := context.WithCancel(c.ctx)
+	defer sesCancel()
+
+	var rb *ReorderBuffer
+	if c.cfg.Reorder {
+		rb = NewReorderBuffer(0, c.cfg.reorderDepth(), c.cfg.reorderHold())
+		rb.AcceptLate(time.Second)
+	}
+
+	var cal *Calibrator
+	if c.calibrate {
+		cal = NewCalibrator(CalibSettings{
+			MaxWire:     c.cfg.maxWire(),
+			DiscoverMTU: c.discoverMTU,
+			Logger:      c.logger,
+		}, func(gen uint32, specs []ProbeSpec) error {
+			pl, err := l.EncodeProbeReq(gen, specs)
+			if err != nil {
+				return err
+			}
+			_, err = c.udpWrite(conns[0], pl)
+			return err
+		}, func(win Window, maxWire int) {
+			if err := l.SetWindow(win, maxWire); err != nil {
+				c.logger.Warn("tsubasa: ignore invalid calibrated window: ", err)
+				return
+			}
+			if _, err := c.udpWrite(conns[0], l.EncodeShapeCfg(win, maxWire)); err != nil {
+				c.logger.Debug("tsubasa: send shapecfg: ", err)
+			}
+		})
+	}
+
+	now := time.Now()
+	c.udpMu.Lock()
+	c.udpLink = l
+	c.udpConns = conns
+	c.udpReorder = rb
+	c.udpCalib = cal
+	c.udpLastTX = now
+	c.udpLastRX = now
+	c.udpMu.Unlock()
+
+	c.setReady(true, nil)
+	c.streamsAfterHandshake()
+
+	// Send an initial keepalive / FEC config so the server knows our presence.
+	_, _ = c.udpWrite(conns[0], l.Keepalive())
+	if c.cfg.FEC.Enabled {
+		_, _ = c.udpWrite(conns[0], l.EncodeFecCfg(c.cfg.FEC.minR(), 0))
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, len(conns)+1)
+	for pathID, pc := range conns {
+		wg.Add(1)
+		go func(pid int, conn net.Conn) {
+			defer wg.Done()
+			if err := c.pumpUDPWire(sesCtx, conn, l, cal); err != nil && sesCtx.Err() == nil {
+				select {
+				case errs <- err:
+				default:
+				}
+			}
+		}(pathID, pc)
+	}
+
+	if cal != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			cal.Run(sesCtx)
+		}()
+	}
+
+	if c.cfg.FEC.Enabled {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c.fecLoops(sesCtx, conns[0], l)
+		}()
+	}
+
+	if rb != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c.reorderLoop(sesCtx, rb)
+		}()
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		c.ackAndPathLoop(sesCtx, conns, l)
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if err := c.keepaliveAndFailoverLoop(sesCtx, conns[0], l); err != nil && sesCtx.Err() == nil {
+			select {
+			case errs <- err:
+			default:
+			}
+		}
+	}()
+
+	var sessionErr error
+	select {
+	case <-c.ctx.Done():
+	case sessionErr = <-errs:
+	}
+	sesCancel()
+	for _, conn := range conns {
+		_ = conn.Close()
+	}
+	wg.Wait()
+
+	c.udpMu.Lock()
+	c.udpLink = nil
+	c.udpConns = nil
+	c.udpReorder = nil
+	c.udpCalib = nil
+	c.udpMu.Unlock()
+
+	return true, sessionErr
+}
+
+func (c *Client) udpWrite(conn net.Conn, sealed []byte) (int, error) {
+	c.udpMu.Lock()
+	c.udpLastTX = time.Now()
+	c.udpMu.Unlock()
+	return conn.Write(c.wrapUDP(sealed))
+}
+
+func (c *Client) udpWriteLink(conns []net.Conn, l *Link, sealed []byte) error {
+	if len(conns) == 0 {
+		return net.ErrClosed
+	}
+	var idx int
+	if len(conns) > 1 && len(sealed) >= 12 {
+		meta := ParseCounter(binary.BigEndian.Uint64(sealed[4:12]))
+		if int(meta.Path) < len(conns) {
+			idx = int(meta.Path)
+		}
+	}
+	_, err := c.udpWrite(conns[idx], sealed)
+	return err
+}
+
+func (c *Client) pumpUDPWire(ctx context.Context, conn net.Conn, l *Link, cal *Calibrator) error {
+	buf := make([]byte, maxDatagram)
+	for {
+		if ctx.Err() != nil {
+			return nil
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+		n, err := conn.Read(buf)
+		if err != nil {
+			if isTimeoutErr(err) {
+				continue
+			}
+			return err
+		}
+		pkt, err := c.unwrapUDP(buf[:n])
+		if err != nil {
+			continue
+		}
+		evs, err := l.Decode(pkt)
+		if err != nil {
+			continue
+		}
+		c.udpMu.Lock()
+		c.udpLastRX = time.Now()
+		conns := c.udpConns
+		c.udpMu.Unlock()
+
+		for _, ev := range evs {
+			switch ev.Type {
+			case EventData:
+				c.deliverUDPInbound(ev)
+			case EventProbe:
+				if cal != nil {
+					cal.OnProbe(ev.Gen, ev.ProbeSize)
+				}
+			case EventProbeReq:
+				for _, spec := range ev.Specs {
+					for i := 0; i < int(spec.Count); i++ {
+						if p, perr := l.EncodeProbe(ev.Gen, int(spec.Size)); perr == nil {
+							_ = c.udpWriteLink(conns, l, p)
+						}
+					}
+				}
+			case EventShapeCfg:
+				if err := l.SetWindow(ev.Win, ev.MaxWire); err != nil {
+					c.logger.Debug("tsubasa: ignore shapecfg: ", err)
+				}
+			case EventFecCfg:
+				l.SetRedundancy(ev.Redundancy)
+				l.SetEgressLoss(ev.LossPPM)
+			case EventNack:
+				for _, w := range l.AnswerNack(ev.Nacks) {
+					_ = c.udpWriteLink(conns, l, w)
+				}
+			case EventStream:
+				c.onStream(ev)
+			}
+		}
+	}
+}
+
+func (c *Client) deliverUDPInbound(ev Event) {
+	c.udpReorderM.Lock()
+	c.udpMu.Lock()
+	rb := c.udpReorder
+	c.udpMu.Unlock()
+	var pkts [][]byte
+	if rb != nil && ev.Ordered {
+		now := time.Now()
+		pkts = rb.Push(ev.Seq, ev.Data, now)
+		pkts = append(pkts, rb.Flush(now)...)
+	} else {
+		pkts = [][]byte{ev.Data}
+	}
+	c.udpReorderM.Unlock()
+
+	if len(pkts) > 0 {
+		c.emitInboundPackets(pkts)
+	}
+}
+
+func (c *Client) reorderLoop(ctx context.Context, rb *ReorderBuffer) {
+	t := time.NewTicker(c.cfg.reorderHold() / 2)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			c.udpReorderM.Lock()
+			pkts := rb.Flush(time.Now())
+			c.udpReorderM.Unlock()
+			if len(pkts) > 0 {
+				c.emitInboundPackets(pkts)
+			}
+		}
+	}
+}
+
+func (c *Client) emitInboundPackets(pkts [][]byte) {
+	headroom := c.handler.FrontHeadroom()
+	buffers := make([]*buf.Buffer, len(pkts))
+	for i, pkt := range pkts {
+		buffers[i] = makeInboundBuffer(pkt, headroom)
+	}
+	_ = c.handler.WriteInboundBuffers(buffers)
+}
+
+func (c *Client) fecLoops(ctx context.Context, conn net.Conn, l *Link) {
+	flushT := time.NewTicker(c.cfg.FEC.flushInterval())
+	adaptT := time.NewTicker(c.cfg.FEC.adaptInterval())
+	defer flushT.Stop()
+	defer adaptT.Stop()
+
+	var harqT *time.Ticker
+	var harqC <-chan time.Time
+	if c.cfg.FEC.HARQ {
+		harqT = time.NewTicker(harqScanInterval)
+		harqC = harqT.C
+		defer harqT.Stop()
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-flushT.C:
+			for _, w := range l.Flush() {
+				_, _ = c.udpWrite(conn, w)
+			}
+		case <-adaptT.C:
+			loss, symbols := l.InboundLossSample()
+			k := int(l.PeerGenerationSize() + 0.5)
+			r := c.cfg.FEC.redundancyFor(loss, symbols, k, c.cfg.FEC.minR())
+			ppm := int(loss * 1_000_000)
+			_, _ = c.udpWrite(conn, l.EncodeFecCfg(r, ppm))
+		case <-harqC:
+			for _, w := range l.NackScan() {
+				_, _ = c.udpWrite(conn, w)
+			}
+		}
+	}
+}
+
+func (c *Client) ackAndPathLoop(ctx context.Context, conns []net.Conn, l *Link) {
+	ticks := 0
+	every := int(pathAckInterval / pathTick)
+	if len(conns) > 1 {
+		every = int(20 * time.Millisecond / pathTick)
+	}
+	if every < 1 {
+		every = 1
+	}
+	t := time.NewTicker(pathTick)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			ticks++
+			for _, w := range l.PathProbes() {
+				_ = c.udpWriteLink(conns, l, w)
+			}
+			if ticks >= every {
+				ticks = 0
+				for _, w := range l.EncodeAcks() {
+					_ = c.udpWriteLink(conns, l, w)
+				}
+			}
+		}
+	}
+}
+
+func (c *Client) keepaliveAndFailoverLoop(ctx context.Context, conn net.Conn, l *Link) error {
+	checkEvery := min(c.keepalive, time.Second)
+	t := time.NewTicker(checkEvery)
+	defer t.Stop()
+	lastKA := time.Now()
+	failover := c.cfg.failover()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case now := <-t.C:
+			c.udpMu.Lock()
+			lastTX, lastRX := c.udpLastTX, c.udpLastRX
+			c.udpMu.Unlock()
+			if now.Sub(lastKA) >= c.keepalive {
+				lastKA = now
+				_, _ = c.udpWrite(conn, l.Keepalive())
+			}
+			if lastTX.After(lastRX) && now.Sub(lastRX) >= failover && now.Sub(lastTX) < failover {
+				return errors.New("tsubasa: inbound silence timeout, reconnecting")
+			}
+		}
+	}
+}
+
+func (c *Client) runTCPSession() (bool, error) {
+	dialCtx, cancelDial := context.WithTimeout(c.ctx, streamHandshakeTimeout)
+	rawConn, err := c.dialer.DialContext(dialCtx, N.NetworkTCP, c.server)
+	if err != nil {
+		cancelDial()
+		return false, err
+	}
+	if c.tlsConfig != nil {
+		tlsConn, tlsErr := tls.ClientHandshake(dialCtx, rawConn, c.tlsConfig)
+		if tlsErr != nil {
+			cancelDial()
+			_ = rawConn.Close()
+			return false, tlsErr
+		}
+		rawConn = tlsConn
+	}
+	sc := NewStreamConn(rawConn, maxDatagram)
+	deadline, _ := dialCtx.Deadline()
+	if err := rawConn.SetDeadline(deadline); err != nil {
+		cancelDial()
+		_ = rawConn.Close()
+		return false, err
+	}
+
+	init, err := c.cfg.newInitiator()
+	if err != nil {
+		cancelDial()
+		_ = rawConn.Close()
+		return false, err
+	}
+	hello, err := init.Hello()
+	if err != nil {
+		cancelDial()
+		_ = rawConn.Close()
+		return false, err
+	}
+	if err := sc.WriteMsg(hello); err != nil {
+		cancelDial()
+		_ = rawConn.Close()
+		return false, err
+	}
+	hsBuf := make([]byte, maxDatagram)
+	n, err := sc.ReadMsg(hsBuf)
+	if err != nil {
+		cancelDial()
+		_ = rawConn.Close()
+		return false, err
+	}
+	sess, err := init.Finish(hsBuf[:n])
+	if err != nil {
+		cancelDial()
+		_ = rawConn.Close()
+		return false, err
+	}
+	l, err := NewLink(sess, Window{}, MaxUDPPayload, PolicyAuto)
+	if err != nil {
+		cancelDial()
+		_ = rawConn.Close()
+		return false, err
+	}
+	l.SetLossless()
+
+	if l.PQPending() {
+		first, pqErr := l.PQInitiate()
+		if pqErr != nil {
+			cancelDial()
+			_ = rawConn.Close()
+			return false, pqErr
+		}
+		for _, w := range first {
+			if err := sc.WriteMsg(w); err != nil {
+				cancelDial()
+				_ = rawConn.Close()
+				return false, err
+			}
+		}
+		for l.PQPending() {
+			if err := l.PQErr(); err != nil {
+				cancelDial()
+				_ = rawConn.Close()
+				return false, err
+			}
+			pn, err := sc.ReadMsg(hsBuf)
+			if err != nil {
+				cancelDial()
+				_ = rawConn.Close()
+				return false, err
+			}
+			evs, err := l.Decode(hsBuf[:pn])
+			if err != nil {
+				continue
+			}
+			for _, ev := range evs {
+				if ev.Type == EventReply {
+					for _, w := range ev.Reply {
+						if err := sc.WriteMsg(w); err != nil {
+							cancelDial()
+							_ = rawConn.Close()
+							return false, err
+						}
+					}
+				}
+			}
+		}
+	}
+	cancelDial()
+	if err := rawConn.SetDeadline(time.Time{}); err != nil {
+		_ = rawConn.Close()
+		return false, err
+	}
+
+	c.tcpMu.Lock()
+	c.tcpConn = sc
+	c.tcpLink = l
+	c.tcpMu.Unlock()
+	c.setReady(true, nil)
+
+	sesCtx, sesCancel := context.WithCancel(c.ctx)
+	stopCancel := context.AfterFunc(sesCtx, func() { _ = sc.Close() })
+	pulse := startStreamPulse(0, sesCtx.Done(), l, sc, func(silent time.Duration) {
+		_ = sc.Close()
+	})
+	defer func() {
+		sesCancel()
+		stopCancel()
+		_ = sc.Close()
+		pulse.wait()
+		c.tcpMu.Lock()
+		c.tcpConn = nil
+		c.tcpLink = nil
+		c.tcpMu.Unlock()
+	}()
+
+	readBuf := make([]byte, maxDatagram)
+	for {
+		rn, err := sc.ReadMsg(readBuf)
+		if err != nil {
+			return true, err
+		}
+		evs, err := l.Decode(readBuf[:rn])
+		if err != nil {
+			continue
+		}
+		pulse.heard(evs)
+		var pkts [][]byte
+		for _, ev := range evs {
+			if ev.Type == EventData {
+				pkts = append(pkts, ev.Data)
+			}
+		}
+		if len(pkts) > 0 {
+			c.emitInboundPackets(pkts)
+		}
+	}
+}
+
+func (c *Client) WritePacketBuffers(packetBuffers []*buf.Buffer) error {
+	defer buf.ReleaseMulti(packetBuffers)
+
+	c.udpMu.Lock()
+	ul := c.udpLink
+	conns := c.udpConns
+	c.udpMu.Unlock()
+	if ul != nil && len(conns) > 0 {
+		for _, pb := range packetBuffers {
+			wires, err := ul.Encode(pb.Bytes())
+			if err != nil {
+				continue
+			}
+			for _, w := range wires {
+				if err := c.udpWriteLink(conns, ul, w); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+
+	c.tcpMu.Lock()
+	tl := c.tcpLink
+	tc := c.tcpConn
+	c.tcpMu.Unlock()
+	if tl != nil && tc != nil {
+		for _, pb := range packetBuffers {
+			wires, err := tl.Encode(pb.Bytes())
+			if err != nil {
+				continue
+			}
+			for _, w := range wires {
+				if err := tc.WriteMsg(w); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+
+	return E.New("tsubasa: endpoint is not ready")
+}
+
+// StreamsAvailable reports whether the active UDP session supports reliable streams.
+func (c *Client) StreamsAvailable() bool {
+	c.udpMu.Lock()
+	l := c.udpLink
+	c.udpMu.Unlock()
+	return l != nil && l.Has(CapStream)
+}
+
+// DatagramsAvailable reports whether the active UDP session supports datagrams on streams.
+func (c *Client) DatagramsAvailable() bool {
+	c.udpMu.Lock()
+	l := c.udpLink
+	c.udpMu.Unlock()
+	return l != nil && l.Has(CapStream) && l.Has(CapDatagram)
+}
+
+const udpStreamPrefix = "udp:"
+
+var ErrNoStreams = errors.New("tsubasa: server does not support streams")
+
+func (c *Client) OpenStream(addr string) (net.Conn, error) {
+	if !c.StreamsAvailable() {
+		return nil, ErrNoStreams
+	}
+	cs := c.streamConn()
+	if cs == nil {
+		return nil, ErrNoStreams
+	}
+	return cs.Open(addr)
+}
+
+func (c *Client) OpenUDP(addr string) (*rstream.Stream, error) {
+	if !c.DatagramsAvailable() {
+		return nil, ErrNoStreams
+	}
+	cs := c.streamConn()
+	if cs == nil {
+		return nil, ErrNoStreams
+	}
+	return cs.Open(udpStreamPrefix + addr)
+}
+
+func (c *Client) streamConn() *rstream.Conn {
+	c.streamMu.Lock()
+	defer c.streamMu.Unlock()
+	if c.streams != nil {
+		select {
+		case <-c.streams.Done():
+			c.streams.Wait()
+			c.streams = nil
+		default:
+			return c.streams
+		}
+	}
+	var tb [4]byte
+	if _, err := rand.Read(tb[:]); err != nil {
+		return nil
+	}
+	token := binary.BigEndian.Uint32(tb[:])
+	var initRTT time.Duration
+	c.udpMu.Lock()
+	if c.udpLink != nil {
+		initRTT = c.udpLink.MinRTT()
+	}
+	c.udpMu.Unlock()
+	conn := rstream.New(rstream.Config{
+		Client:      true,
+		Send:        func(p []byte) error { return c.sendStream(token, p) },
+		MaxPacket:   c.maxStreamPacket,
+		InitialRTT:  initRTT,
+		IdleTimeout: streamIdle,
+		Keepalive:   streamKeepalive,
+		TailRepair:  !c.cfg.NoTailRepair,
+		Logf:        c.logf,
+	})
+	c.streams = conn
+	c.streamTk = token
+	return conn
+}
+
+func (c *Client) logf(format string, args ...any) {
+	if c.logger != nil {
+		c.logger.Debug(fmt.Sprintf(format, args...))
+	}
+}
+
+func (c *Client) maxStreamPacket() int {
+	c.udpMu.Lock()
+	l := c.udpLink
+	c.udpMu.Unlock()
+	if l == nil {
+		return 0
+	}
+	return l.MaxStreamPayload()
+}
+
+func (c *Client) sendStream(token uint32, p []byte) error {
+	c.udpMu.Lock()
+	l := c.udpLink
+	conns := c.udpConns
+	c.udpMu.Unlock()
+	if l == nil || len(conns) == 0 {
+		return ErrNoStreams
+	}
+	w, err := l.EncodeStream(token, p)
+	if err != nil {
+		return err
+	}
+	return c.udpWriteLink(conns, l, w)
+}
+
+func (c *Client) onStream(ev Event) {
+	c.streamMu.Lock()
+	cs := c.streams
+	tk := c.streamTk
+	c.streamMu.Unlock()
+	if cs != nil && tk == ev.Token {
+		cs.Receive(ev.Data)
+	}
+}
+
+func (c *Client) streamsAfterHandshake() {
+	ok := c.StreamsAvailable()
+	c.streamMu.Lock()
+	cs := c.streams
+	if cs != nil && !ok {
+		c.streams = nil
+	}
+	c.streamMu.Unlock()
+	if cs == nil {
+		return
+	}
+	if !ok {
+		cs.Close()
+		cs.Wait()
+		return
+	}
+	cs.Ping()
+}
+
+func (c *Client) closeStreams() {
+	c.streamMu.Lock()
+	cs := c.streams
+	c.streams = nil
+	c.streamMu.Unlock()
+	if cs != nil {
+		cs.Close()
+		cs.Wait()
+	}
+}
+
+func setUDPSocketBuffers(conn net.Conn) {
+	type bufSetter interface {
+		SetReadBuffer(bytes int) error
+		SetWriteBuffer(bytes int) error
+	}
+	const sockBuf = 4 << 20
+	if s, ok := conn.(bufSetter); ok {
+		_ = s.SetReadBuffer(sockBuf)
+		_ = s.SetWriteBuffer(sockBuf)
+	}
+}
+
+var _ atomic.Bool

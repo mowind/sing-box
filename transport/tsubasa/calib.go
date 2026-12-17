@@ -1,0 +1,397 @@
+package tsubasa
+
+import (
+	"context"
+	"math"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/sagernet/sing/common/logger"
+)
+
+type CalibSettings struct {
+	Sizes        []int
+	Repeat       int
+	RoundTimeout time.Duration
+	Interval     time.Duration
+	MinWire      int
+	MaxWire      int
+	DiscoverMTU  bool
+	Logger       logger.ContextLogger
+}
+
+const (
+	maxProbeWire   = 0xFFFF
+	maxProbeRepeat = 0xFF
+	askAttempts    = 8
+	askRounds      = 24
+	dropDoubt      = 1e-6
+	maxAsk         = 16
+	retryAfter     = 15 * time.Second
+)
+
+func (s CalibSettings) withDefaults() CalibSettings {
+	if len(s.Sizes) == 0 {
+		s.Sizes = []int{64, 128, 256, 320, 384, 448, 512, 576, 704, 896, 1152, 1400}
+	} else {
+		s.Sizes = append([]int(nil), s.Sizes...)
+	}
+	if s.Repeat <= 0 {
+		s.Repeat = 3
+	} else if s.Repeat > maxProbeRepeat {
+		s.Repeat = maxProbeRepeat
+	}
+	if s.RoundTimeout <= 0 {
+		s.RoundTimeout = 600 * time.Millisecond
+	}
+	if s.Interval <= 0 {
+		s.Interval = 5 * time.Minute
+	}
+	if s.MinWire <= 0 {
+		s.MinWire = 48
+	} else if s.MinWire > maxProbeWire {
+		s.MinWire = maxProbeWire
+	}
+	if s.MaxWire <= 0 {
+		s.MaxWire = 1452
+	} else if s.MaxWire > maxProbeWire {
+		s.MaxWire = maxProbeWire
+	}
+	if s.MaxWire < s.MinWire {
+		s.MaxWire = s.MinWire
+	}
+	clean := s.Sizes[:0]
+	for _, sz := range s.Sizes {
+		switch {
+		case sz <= 0:
+			continue
+		case sz < s.MinWire:
+			sz = s.MinWire
+		case sz > s.MaxWire:
+			sz = s.MaxWire
+		}
+		clean = append(clean, sz)
+	}
+	if len(clean) == 0 {
+		clean = []int{s.MinWire}
+	}
+	sort.Ints(clean)
+	dedup := clean[:0]
+	for _, sz := range clean {
+		if len(dedup) == 0 || dedup[len(dedup)-1] != sz {
+			dedup = append(dedup, sz)
+		}
+	}
+	s.Sizes = dedup
+	return s
+}
+
+type Calibrator struct {
+	s        CalibSettings
+	sendReq  func(gen uint32, specs []ProbeSpec) error
+	onResult func(win Window, maxWire int)
+
+	mu      sync.Mutex
+	gen     uint32
+	pending map[uint32]map[int]int
+
+	canary int
+}
+
+func NewCalibrator(s CalibSettings, sendReq func(uint32, []ProbeSpec) error, onResult func(Window, int)) *Calibrator {
+	return &Calibrator{
+		s:        s.withDefaults(),
+		sendReq:  sendReq,
+		onResult: onResult,
+		pending:  make(map[uint32]map[int]int),
+	}
+}
+
+func (c *Calibrator) logInfo(args ...any) {
+	if c.s.Logger != nil {
+		c.s.Logger.Info(args...)
+	}
+}
+
+func (c *Calibrator) OnProbe(gen uint32, size int) {
+	c.mu.Lock()
+	if m := c.pending[gen]; m != nil {
+		m[size]++
+	}
+	c.mu.Unlock()
+}
+
+func (c *Calibrator) Run(ctx context.Context) {
+	retry := retryAfter
+	for {
+		wait := c.s.Interval
+		if c.runOnce(ctx) {
+			retry = retryAfter
+		} else {
+			if retry < wait {
+				wait = retry
+			}
+			retry *= 2
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+}
+
+func (c *Calibrator) runOnce(ctx context.Context) bool {
+	win, ok := c.Calibrate(ctx)
+	if !ok {
+		return false
+	}
+	maxWire := c.s.MaxWire
+	if c.s.DiscoverMTU {
+		if maxWire, ok = c.discoverMTU(ctx, win); !ok {
+			c.logInfo("calibrate: path MTU probing got no answer; keeping previous shaping")
+			return false
+		}
+	}
+	c.onResult(win, maxWire)
+	return true
+}
+
+func (c *Calibrator) discoverMTU(ctx context.Context, win Window) (maxWire int, ok bool) {
+	ceiling := c.s.MaxWire
+	drop, ok := c.dropped(ctx, ceiling)
+	if !ok {
+		return 0, false
+	}
+	if !drop {
+		return ceiling, true
+	}
+	floor := c.s.MinWire
+	if win.Hi >= win.Lo && win.Hi > 0 && win.Hi+1 > floor {
+		floor = win.Hi + 1
+	}
+	if floor >= ceiling {
+		return ceiling, true
+	}
+	if drop, ok = c.dropped(ctx, floor); !ok {
+		return 0, false
+	} else if drop {
+		return ceiling, true
+	}
+	lo, hi := floor, ceiling
+	for hi-lo > 1 {
+		mid := (lo + hi) / 2
+		if drop, ok = c.dropped(ctx, mid); !ok {
+			return 0, false
+		} else if drop {
+			hi = mid
+		} else {
+			lo = mid
+		}
+	}
+	c.logInfo("calibrate: PMTU wire ", lo, " (IP total ", lo+28, "); ceiling ", ceiling, " fragments")
+	return lo, true
+}
+
+func (c *Calibrator) Calibrate(ctx context.Context) (Window, bool) {
+	c.canary = 0
+	passed := make(map[int]bool, len(c.s.Sizes))
+	anyPass := false
+	for attempt := 0; attempt < askAttempts && !anyPass; attempt++ {
+		counts, ok := c.round(ctx, c.s.Sizes)
+		if !ok {
+			return Window{}, false
+		}
+		for _, sz := range c.s.Sizes {
+			if counts[sz] > 0 {
+				passed[sz], anyPass = true, true
+			}
+		}
+	}
+	if !anyPass {
+		c.logInfo("calibrate: no size passed; path unusable or peer not responding")
+		return Window{}, false
+	}
+	for _, sz := range c.s.Sizes {
+		if passed[sz] {
+			c.canary = sz
+			break
+		}
+	}
+	for _, sz := range c.s.Sizes {
+		if passed[sz] {
+			continue
+		}
+		drop, ok := c.dropped(ctx, sz)
+		if !ok {
+			c.logInfo("calibrate: no answer about size ", sz, "; keeping previous shaping")
+			return Window{}, false
+		}
+		passed[sz] = !drop
+	}
+
+	win, found, ok := c.detect(ctx, passed)
+	if !ok {
+		c.logInfo("calibrate: window edges got no answer; keeping previous shaping")
+		return Window{}, false
+	}
+	if !found {
+		c.logInfo("calibrate: no drop window detected (all probed sizes pass)")
+		return Window{}, true
+	}
+	c.logInfo("calibrate: drop window wire [", win.Lo, ",", win.Hi, "] (IP total [", win.Lo+28, ",", win.Hi+28, "])")
+	return win, true
+}
+
+func (c *Calibrator) detect(ctx context.Context, passed map[int]bool) (win Window, found, ok bool) {
+	sizes := c.s.Sizes
+	n := len(sizes)
+
+	loIdx := -1
+	for i := 0; i+1 < n; i++ {
+		if passed[sizes[i]] && !passed[sizes[i+1]] {
+			loIdx = i
+			break
+		}
+	}
+	if loIdx == -1 {
+		return Window{}, false, true
+	}
+	hiIdx := -1
+	for j := loIdx + 1; j+1 < n; j++ {
+		if !passed[sizes[j]] && passed[sizes[j+1]] {
+			hiIdx = j
+			break
+		}
+	}
+
+	loEdge, ok := c.lowerEdge(ctx, sizes[loIdx], sizes[loIdx+1])
+	if !ok {
+		return Window{}, false, false
+	}
+	hiEdge := c.s.MaxWire
+	if hiIdx != -1 {
+		if hiEdge, ok = c.upperEdge(ctx, sizes[hiIdx], sizes[hiIdx+1]); !ok {
+			return Window{}, false, false
+		}
+	}
+	if hiEdge < loEdge {
+		hiEdge = loEdge
+	}
+	return Window{Lo: loEdge, Hi: hiEdge}, true, true
+}
+
+func (c *Calibrator) lowerEdge(ctx context.Context, loPass, hiDrop int) (int, bool) {
+	if loPass < c.s.MinWire {
+		loPass = c.s.MinWire
+	}
+	for hiDrop-loPass > 1 {
+		mid := (loPass + hiDrop) / 2
+		drop, ok := c.dropped(ctx, mid)
+		if !ok {
+			return 0, false
+		}
+		if drop {
+			hiDrop = mid
+		} else {
+			loPass = mid
+		}
+	}
+	return hiDrop, true
+}
+
+func (c *Calibrator) upperEdge(ctx context.Context, loDrop, hiPass int) (int, bool) {
+	for hiPass-loDrop > 1 {
+		mid := (loDrop + hiPass) / 2
+		drop, ok := c.dropped(ctx, mid)
+		if !ok {
+			return 0, false
+		}
+		if drop {
+			loDrop = mid
+		} else {
+			hiPass = mid
+		}
+	}
+	return loDrop, true
+}
+
+func (c *Calibrator) dropped(ctx context.Context, size int) (drop, ok bool) {
+	var lost, canarySent, canaryGot int
+	count := c.s.Repeat
+	for empty, rounds := 0, 0; empty < askAttempts && rounds < askRounds; rounds++ {
+		counts, live := c.ask(ctx, size, count)
+		if !live {
+			return false, false
+		}
+		switch {
+		case counts[size] > 0:
+			return false, true
+		case size != c.canary && counts[c.canary] > 0:
+			empty = 0
+			lost += count
+			canarySent += count
+			canaryGot += min(counts[c.canary], count)
+			loss := float64(canarySent-canaryGot+1) / float64(canarySent+2)
+			need := int(math.Ceil(math.Log(dropDoubt) / math.Log(loss)))
+			if lost >= need {
+				return true, true
+			}
+			count = min(max(need-lost, c.s.Repeat), maxAsk)
+		default:
+			empty++
+		}
+	}
+	return false, false
+}
+
+func (c *Calibrator) round(ctx context.Context, sizes []int) (map[int]int, bool) {
+	specs := make([]ProbeSpec, 0, len(sizes)+1)
+	asked := false
+	for _, sz := range sizes {
+		specs = append(specs, ProbeSpec{Size: uint16(sz), Count: uint8(c.s.Repeat)})
+		asked = asked || sz == c.canary
+	}
+	if c.canary != 0 && !asked {
+		specs = append(specs, ProbeSpec{Size: uint16(c.canary), Count: uint8(c.s.Repeat)})
+	}
+	return c.request(ctx, specs)
+}
+
+func (c *Calibrator) ask(ctx context.Context, size, count int) (map[int]int, bool) {
+	specs := []ProbeSpec{{Size: uint16(size), Count: uint8(count)}}
+	if c.canary != 0 && size != c.canary {
+		specs = append(specs, ProbeSpec{Size: uint16(c.canary), Count: uint8(count)})
+	}
+	return c.request(ctx, specs)
+}
+
+func (c *Calibrator) request(ctx context.Context, specs []ProbeSpec) (map[int]int, bool) {
+	c.mu.Lock()
+	c.gen++
+	gen := c.gen
+	c.pending[gen] = make(map[int]int)
+	c.mu.Unlock()
+
+	if err := c.sendReq(gen, specs); err != nil {
+		c.logInfo("probe req: ", err)
+	}
+	timer := time.NewTimer(c.s.RoundTimeout)
+	select {
+	case <-ctx.Done():
+		timer.Stop()
+		c.mu.Lock()
+		delete(c.pending, gen)
+		c.mu.Unlock()
+		return nil, false
+	case <-timer.C:
+	}
+	c.mu.Lock()
+	counts := c.pending[gen]
+	delete(c.pending, gen)
+	c.mu.Unlock()
+	return counts, true
+}

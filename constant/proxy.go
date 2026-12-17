@@ -33,6 +33,8 @@ const (
 	TypeOpenVPNServer      = "openvpn-server"
 	TypeMASQUEClient       = "masque-client"
 	TypeMASQUEServer       = "masque-server"
+	TypeTsubasaClient      = "tsubasa-client"
+	TypeTsubasaServer      = "tsubasa-server"
 	TypeTailscale          = "tailscale"
 	TypeTailcat            = "tailcat"
 	TypeCloudflared        = "cloudflared"
@@ -121,6 +123,10 @@ func ProxyDisplayName(proxyType string) string {
 		return "MASQUE Client"
 	case TypeMASQUEServer:
 		return "MASQUE Server"
+	case TypeTsubasaClient:
+		return "Tsubasa Client"
+	case TypeTsubasaServer:
+		return "Tsubasa Server"
 	case TypeTailscale:
 		return "Tailscale"
 	case TypeTailcat:

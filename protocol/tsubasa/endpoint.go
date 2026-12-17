@@ -1,0 +1,484 @@
+package tsubasa
+
+import (
+	"context"
+	"net"
+	"net/netip"
+	"os"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/endpoint"
+	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/transport/device"
+	"github.com/sagernet/sing-box/transport/tsubasa"
+	"github.com/sagernet/sing-box/transport/tsubasa/rstream"
+	"github.com/sagernet/sing-tun"
+	"github.com/sagernet/sing/common/buf"
+	"github.com/sagernet/sing/common/bufio"
+	E "github.com/sagernet/sing/common/exceptions"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/service"
+)
+
+func RegisterEndpoint(registry *endpoint.Registry) {
+	endpoint.Register[option.TsubasaClientEndpointOptions](registry, C.TypeTsubasaClient, NewClientEndpoint)
+	endpoint.Register[option.TsubasaServerEndpointOptions](registry, C.TypeTsubasaServer, NewServerEndpoint)
+}
+
+type endpointBase struct {
+	endpoint.Adapter
+	router  adapter.Router
+	logger  log.ContextLogger
+	system  bool
+	network adapter.NetworkManager
+}
+
+func newDeviceOptions(ctx context.Context, logger log.ContextLogger, handler tun.Handler, options option.TsubasaEndpointOptions, udpTimeout time.Duration, address []netip.Prefix) *device.Options {
+	if udpTimeout == 0 {
+		udpTimeout = C.UDPTimeout
+	}
+	return &device.Options{
+		Context:             ctx,
+		Logger:              logger,
+		System:              options.System,
+		Handler:             handler,
+		UDPTimeout:          udpTimeout,
+		ICMPTimeout:         C.ICMPTimeout,
+		UDPMapping:          tun.NATMapping(options.UDPMapping),
+		UDPFiltering:        tun.NATFiltering(options.UDPFiltering),
+		UDPNATMax:           options.UDPNATMax,
+		InterfaceFinder:     service.FromContext[adapter.NetworkManager](ctx).InterfaceFinder(),
+		Name:                options.Name,
+		NamePrefix:          "tsubasa",
+		MTU:                 options.MTU,
+		PacketFrontHeadroom: 0,
+		Configuration: device.Configuration{
+			MTU:     options.MTU,
+			Address: address,
+		},
+	}
+}
+
+func buildBaseConfig(opts option.TsubasaEndpointOptions, logger log.ContextLogger) (tsubasa.Config, bool, bool, error) {
+	win, err := tsubasa.ParseWindow(opts.Window)
+	if err != nil {
+		return tsubasa.Config{}, false, false, err
+	}
+	policy, err := tsubasa.ParsePolicy(opts.Policy)
+	if err != nil {
+		return tsubasa.Config{}, false, false, err
+	}
+	wireMTU := opts.WireMTU
+	if wireMTU == 0 {
+		wireMTU = tsubasa.DefaultWireMTU
+	}
+
+	var obfs bool
+	var obfsMode tsubasa.ObfsMode
+	if opts.Obfs != nil && opts.Obfs.Enabled {
+		obfs = true
+		obfsMode, err = tsubasa.ParseObfsMode(opts.Obfs.Prefix)
+		if err != nil {
+			return tsubasa.Config{}, false, false, err
+		}
+	}
+
+	var fecCfg tsubasa.FECConfig
+	if opts.FEC != nil && opts.FEC.Enabled {
+		fecCfg = tsubasa.FECConfig{
+			Enabled:        true,
+			MaxGen:         opts.FEC.MaxGen,
+			FlushInterval:  time.Duration(opts.FEC.FlushInterval),
+			MinRedundancy:  opts.FEC.MinRedundancy,
+			MaxRedundancy:  opts.FEC.MaxRedundancy,
+			AdaptInterval:  time.Duration(opts.FEC.AdaptInterval),
+			ResidualTarget: opts.FEC.ResidualTarget,
+			HARQ:           opts.FEC.HARQ == nil || *opts.FEC.HARQ,
+		}
+	}
+
+	reorder := true
+	var reorderDepth int
+	var reorderHold time.Duration
+	if opts.Reorder != nil {
+		if opts.Reorder.Enabled != nil {
+			reorder = *opts.Reorder.Enabled
+		}
+		reorderDepth = opts.Reorder.Depth
+		reorderHold = time.Duration(opts.Reorder.Hold)
+	}
+
+	streamsTCP := true
+	var streamsUDP, noTailRepair bool
+	if opts.Streams != nil {
+		if opts.Streams.TCP != nil {
+			streamsTCP = *opts.Streams.TCP
+		}
+		streamsUDP = opts.Streams.UDP
+		noTailRepair = opts.Streams.NoTailRepair
+	}
+
+	cfg := tsubasa.Config{
+		Win:          win,
+		MaxWire:      wireMTU,
+		Policy:       policy,
+		FEC:          fecCfg,
+		Obfs:         obfs,
+		ObfsMode:     obfsMode,
+		Reorder:      reorder,
+		ReorderDepth: reorderDepth,
+		ReorderHold:  reorderHold,
+		DisablePQ:    opts.DisablePQ,
+		Streams:      streamsTCP || streamsUDP,
+		Datagrams:    streamsUDP,
+		NoTailRepair: noTailRepair,
+		Logger:       logger,
+	}
+	return cfg, streamsTCP, streamsUDP, nil
+}
+
+func (e *endpointBase) newConnection(ctx context.Context, user string, localAddresses []netip.Prefix, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+	var metadata adapter.InboundContext
+	metadata.Inbound = e.Tag()
+	metadata.InboundType = e.Type()
+	metadata.User = user
+	metadata.Source = source
+	if isLocalAddress(localAddresses, destination.Addr) {
+		metadata.OriginDestination = destination
+		destination.Addr = loopbackAddressFor(destination.Addr)
+	}
+	metadata.Destination = destination
+	e.logger.InfoContext(ctx, "inbound connection from ", source)
+	e.logger.InfoContext(ctx, "inbound connection to ", metadata.Destination)
+	e.router.RouteConnectionEx(ctx, conn, metadata, onClose)
+}
+
+func (e *endpointBase) newPacketConnection(ctx context.Context, user string, localAddresses []netip.Prefix, conn N.PacketConn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+	var metadata adapter.InboundContext
+	metadata.Inbound = e.Tag()
+	metadata.InboundType = e.Type()
+	metadata.User = user
+	metadata.Source = source
+	if isLocalAddress(localAddresses, destination.Addr) {
+		metadata.OriginDestination = destination
+		destination.Addr = loopbackAddressFor(destination.Addr)
+		conn = bufio.NewNATPacketConn(bufio.NewNetPacketConn(conn), metadata.OriginDestination, destination)
+	}
+	metadata.Destination = destination
+	e.logger.InfoContext(ctx, "inbound packet connection from ", source)
+	e.logger.InfoContext(ctx, "inbound packet connection to ", metadata.Destination)
+	e.router.RoutePacketConnectionEx(ctx, conn, metadata, onClose)
+}
+
+func (e *endpointBase) newDNSPacket(ctx context.Context, user string, payload []byte, source M.Socksaddr, destination M.Socksaddr, writer N.PacketWriter) {
+	var metadata adapter.InboundContext
+	metadata.Inbound = e.Tag()
+	metadata.InboundType = e.Type()
+	metadata.User = user
+	metadata.Network = N.NetworkUDP
+	metadata.Source = source
+	metadata.Destination = destination
+	metadata.Protocol = C.ProtocolDNS
+	e.logger.InfoContext(ctx, "inbound DNS packet from ", source)
+	e.router.HijackDNSPacket(ctx, payload, writer, metadata)
+}
+
+func (e *endpointBase) judgeFlow(ctx context.Context, user string, localAddresses []netip.Prefix, network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) tun.FlowVerdict {
+	if isLocalAddress(localAddresses, destination.Addr()) {
+		if e.system {
+			return tun.FlowVerdict{Action: tun.ActionAccept}
+		}
+		return adapter.JudgeHostFlow(ctx, e.network, e.logger, network, source, destination)
+	}
+	return adapter.JudgeFlow(e.router, adapter.InboundContext{Inbound: e.Tag(), InboundType: e.Type(), User: user}, network, source, destination, firstPacket)
+}
+
+func isLocalAddress(localAddresses []netip.Prefix, address netip.Addr) bool {
+	return slices.ContainsFunc(localAddresses, func(localPrefix netip.Prefix) bool {
+		return address == localPrefix.Addr()
+	})
+}
+
+func loopbackAddressFor(address netip.Addr) netip.Addr {
+	if address.Is4() {
+		return netip.AddrFrom4([4]uint8{127, 0, 0, 1})
+	}
+	return netip.IPv6Loopback()
+}
+
+type datagramConn struct {
+	stream *rstream.Stream
+	remote M.Socksaddr
+	mu     sync.Mutex
+	buf    []byte
+}
+
+func newDatagramConn(stream *rstream.Stream, remote M.Socksaddr) *datagramConn {
+	return &datagramConn{stream: stream, remote: remote}
+}
+
+func (c *datagramConn) Read(p []byte) (int, error) {
+	c.mu.Lock()
+	if len(c.buf) > 0 {
+		n := copy(p, c.buf)
+		c.buf = c.buf[n:]
+		c.mu.Unlock()
+		return n, nil
+	}
+	c.mu.Unlock()
+
+	dgram, err := c.stream.ReadDatagram()
+	if err != nil {
+		return 0, err
+	}
+	n := copy(p, dgram)
+	if n < len(dgram) {
+		c.mu.Lock()
+		c.buf = append(c.buf[:0], dgram[n:]...)
+		c.mu.Unlock()
+	}
+	return n, nil
+}
+
+func (c *datagramConn) Write(p []byte) (int, error) {
+	if err := c.stream.SendDatagram(p); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func (c *datagramConn) Close() error                       { return c.stream.Close() }
+func (c *datagramConn) LocalAddr() net.Addr                { return c.stream.LocalAddr() }
+func (c *datagramConn) RemoteAddr() net.Addr               { return c.remote }
+func (c *datagramConn) SetDeadline(t time.Time) error      { return c.stream.SetDeadline(t) }
+func (c *datagramConn) SetReadDeadline(t time.Time) error  { return c.stream.SetReadDeadline(t) }
+func (c *datagramConn) SetWriteDeadline(t time.Time) error { return c.stream.SetWriteDeadline(t) }
+
+type dgPacket struct {
+	data []byte
+	addr net.Addr
+}
+
+type datagramPacketConn struct {
+	openUDP func(addr string) (*rstream.Stream, error)
+
+	mu      sync.Mutex
+	streams map[string]*rstream.Stream
+	closed  bool
+	done    chan struct{}
+	recvCh  chan dgPacket
+	wg      sync.WaitGroup
+
+	deadlineMu   sync.Mutex
+	readDeadline time.Time
+	deadlineWake chan struct{}
+}
+
+func newDatagramPacketConn(openUDP func(addr string) (*rstream.Stream, error)) *datagramPacketConn {
+	return &datagramPacketConn{
+		openUDP:      openUDP,
+		streams:      make(map[string]*rstream.Stream),
+		done:         make(chan struct{}),
+		recvCh:       make(chan dgPacket, 128),
+		deadlineWake: make(chan struct{}),
+	}
+}
+
+func (c *datagramPacketConn) getOrOpen(target string, replyAddr net.Addr) (*rstream.Stream, error) {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil, net.ErrClosed
+	}
+	if s, ok := c.streams[target]; ok {
+		c.mu.Unlock()
+		return s, nil
+	}
+	c.mu.Unlock()
+
+	s, err := c.openUDP(target)
+	if err != nil {
+		return nil, err
+	}
+
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		_ = s.Close()
+		return nil, net.ErrClosed
+	}
+	if existing, ok := c.streams[target]; ok {
+		c.mu.Unlock()
+		_ = s.Close()
+		return existing, nil
+	}
+	c.streams[target] = s
+	c.wg.Add(1)
+	go c.readLoop(target, s, replyAddr)
+	c.mu.Unlock()
+	return s, nil
+}
+
+func (c *datagramPacketConn) readLoop(target string, s *rstream.Stream, replyAddr net.Addr) {
+	defer c.wg.Done()
+	for {
+		data, err := s.ReadDatagram()
+		if err != nil {
+			c.mu.Lock()
+			if c.streams[target] == s {
+				delete(c.streams, target)
+			}
+			c.mu.Unlock()
+			return
+		}
+		select {
+		case c.recvCh <- dgPacket{data: data, addr: replyAddr}:
+		case <-c.done:
+			return
+		}
+	}
+}
+
+func (c *datagramPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	for {
+		c.deadlineMu.Lock()
+		dl := c.readDeadline
+		wake := c.deadlineWake
+		c.deadlineMu.Unlock()
+
+		var timer *time.Timer
+		var timerCh <-chan time.Time
+		if !dl.IsZero() {
+			wait := time.Until(dl)
+			if wait <= 0 {
+				return 0, nil, os.ErrDeadlineExceeded
+			}
+			timer = time.NewTimer(wait)
+			timerCh = timer.C
+		}
+
+		select {
+		case pkt := <-c.recvCh:
+			if timer != nil {
+				timer.Stop()
+			}
+			n := copy(p, pkt.data)
+			return n, pkt.addr, nil
+		case <-c.done:
+			if timer != nil {
+				timer.Stop()
+			}
+			return 0, nil, net.ErrClosed
+		case <-timerCh:
+			return 0, nil, os.ErrDeadlineExceeded
+		case <-wake:
+			if timer != nil {
+				timer.Stop()
+			}
+		}
+	}
+}
+
+func (c *datagramPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if addr == nil {
+		return 0, E.New("tsubasa: missing destination address")
+	}
+	dest := M.SocksaddrFromNet(addr)
+	target := addr.String()
+	replyAddr := addr
+	if dest.IsValid() {
+		target = dest.String()
+		replyAddr = dest
+	}
+	s, err := c.getOrOpen(target, replyAddr)
+	if err != nil {
+		return 0, err
+	}
+	if err := s.SendDatagram(p); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func (c *datagramPacketConn) Close() error {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil
+	}
+	c.closed = true
+	close(c.done)
+	toClose := make([]*rstream.Stream, 0, len(c.streams))
+	for _, s := range c.streams {
+		toClose = append(toClose, s)
+	}
+	clear(c.streams)
+	c.mu.Unlock()
+
+	for _, s := range toClose {
+		_ = s.Close()
+	}
+	c.wg.Wait()
+	return nil
+}
+
+func (c *datagramPacketConn) LocalAddr() net.Addr {
+	return &net.UDPAddr{}
+}
+
+func (c *datagramPacketConn) SetDeadline(t time.Time) error {
+	return c.SetReadDeadline(t)
+}
+
+func (c *datagramPacketConn) SetReadDeadline(t time.Time) error {
+	c.deadlineMu.Lock()
+	c.readDeadline = t
+	close(c.deadlineWake)
+	c.deadlineWake = make(chan struct{})
+	c.deadlineMu.Unlock()
+	return nil
+}
+
+func (c *datagramPacketConn) SetWriteDeadline(t time.Time) error {
+	return nil
+}
+
+type serverDatagramPacketConn struct {
+	stream      *rstream.Stream
+	destination M.Socksaddr
+}
+
+func newServerDatagramPacketConn(stream *rstream.Stream, destination M.Socksaddr) *serverDatagramPacketConn {
+	return &serverDatagramPacketConn{
+		stream:      stream,
+		destination: destination,
+	}
+}
+
+func (c *serverDatagramPacketConn) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, error) {
+	dgram, err := c.stream.ReadDatagram()
+	if err != nil {
+		return M.Socksaddr{}, err
+	}
+	if _, err := buffer.Write(dgram); err != nil {
+		return M.Socksaddr{}, err
+	}
+	return c.destination, nil
+}
+
+func (c *serverDatagramPacketConn) WritePacket(buffer *buf.Buffer, _ M.Socksaddr) error {
+	defer buffer.Release()
+	return c.stream.SendDatagram(buffer.Bytes())
+}
+
+func (c *serverDatagramPacketConn) Close() error                       { return c.stream.Close() }
+func (c *serverDatagramPacketConn) LocalAddr() net.Addr                { return c.stream.LocalAddr() }
+func (c *serverDatagramPacketConn) SetDeadline(t time.Time) error      { return c.stream.SetDeadline(t) }
+func (c *serverDatagramPacketConn) SetReadDeadline(t time.Time) error  { return c.stream.SetReadDeadline(t) }
+func (c *serverDatagramPacketConn) SetWriteDeadline(t time.Time) error { return c.stream.SetWriteDeadline(t) }

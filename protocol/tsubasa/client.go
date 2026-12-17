@@ -1,0 +1,377 @@
+package tsubasa
+
+import (
+	"context"
+	"net"
+	"net/netip"
+	"slices"
+	"sync/atomic"
+	"time"
+
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/endpoint"
+	"github.com/sagernet/sing-box/common/dialer"
+	"github.com/sagernet/sing-box/common/iponly"
+	"github.com/sagernet/sing-box/common/tls"
+	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/service/oomkiller"
+	"github.com/sagernet/sing-box/transport/device"
+	"github.com/sagernet/sing-box/transport/tsubasa"
+	"github.com/sagernet/sing-tun"
+	"github.com/sagernet/sing/common"
+	"github.com/sagernet/sing/common/buf"
+	"github.com/sagernet/sing/common/bufio"
+	E "github.com/sagernet/sing/common/exceptions"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/service"
+)
+
+var (
+	_ adapter.OutboundWithPreferredRoutes = (*ClientEndpoint)(nil)
+	_ adapter.FlowOutbound                = (*ClientEndpoint)(nil)
+	_ adapter.InterfaceUpdateListener     = (*ClientEndpoint)(nil)
+	_ adapter.OnDemandEndpoint            = (*ClientEndpoint)(nil)
+	_ dialer.PacketDialerWithDestination  = (*ClientEndpoint)(nil)
+	_ tsubasa.ClientHandler               = (*ClientEndpoint)(nil)
+)
+
+type ClientEndpoint struct {
+	endpointBase
+	ctx            context.Context
+	dnsRouter      adapter.DNSRouter
+	client         *tsubasa.Client
+	deviceOptions  *device.Options
+	device         device.Device
+	localAddresses []netip.Prefix
+	streamsTCP     bool
+	streamsUDP     bool
+	onDemand       bool
+	deviceStarted  atomic.Bool
+}
+
+func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.TsubasaClientEndpointOptions) (adapter.Endpoint, error) {
+	if options.Password == "" {
+		return nil, E.New("tsubasa-client: missing password")
+	}
+	serverAddr := options.ServerOptions.Build()
+	if !serverAddr.IsValid() {
+		return nil, E.New("tsubasa-client: invalid server address")
+	}
+	if options.MTU == 0 {
+		options.MTU = tsubasa.DefaultMTU
+	}
+	localAddresses := []netip.Prefix(options.Address)
+	if len(localAddresses) == 0 {
+		localAddresses = []netip.Prefix{netip.MustParsePrefix("10.9.0.2/24")}
+	}
+	transportMode := options.Transport
+	switch transportMode {
+	case "", "udp", "tcp", "auto":
+		if transportMode == "" {
+			transportMode = "udp"
+		}
+	default:
+		return nil, E.New("tsubasa-client: unknown transport: ", transportMode)
+	}
+
+	cfg, streamsTCP, streamsUDP, err := buildBaseConfig(options.TsubasaEndpointOptions, logger)
+	if err != nil {
+		return nil, err
+	}
+	cfg.PSK = tsubasa.DerivePSKCached(options.Password)
+	cfg.Paths = options.Paths
+	cfg.Failover = time.Duration(options.Failover)
+
+	outboundDialer, err := dialer.NewWithOptions(dialer.Options{
+		Context:          ctx,
+		Options:          options.DialerOptions,
+		RemoteIsDomain:   options.ServerIsDomain(),
+		ResolverOnDetour: true,
+		NewDialer:        true,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	var tlsConfig tls.Config
+	if options.TLS != nil && options.TLS.Enabled {
+		tlsConfig, err = tls.NewClientWithOptions(tls.ClientOptions{
+			Context:       ctx,
+			Logger:        logger,
+			ServerAddress: options.Server,
+			Options:       *options.TLS,
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	calibrate := options.Window == ""
+	if options.Calibrate != nil {
+		calibrate = *options.Calibrate
+	}
+
+	ce := &ClientEndpoint{
+		endpointBase: endpointBase{
+			Adapter: endpoint.NewAdapterWithDialerOptions(C.TypeTsubasaClient, tag, []string{N.NetworkTCP, N.NetworkUDP, N.NetworkICMP}, options.DialerOptions),
+			router:  router,
+			logger:  logger,
+			system:  options.System,
+			network: service.FromContext[adapter.NetworkManager](ctx),
+		},
+		ctx:            ctx,
+		dnsRouter:      service.FromContext[adapter.DNSRouter](ctx),
+		localAddresses: localAddresses,
+		streamsTCP:     streamsTCP,
+		streamsUDP:     streamsUDP,
+		onDemand:       options.OnDemand,
+	}
+	ce.deviceOptions = newDeviceOptions(ctx, logger, ce, options.TsubasaEndpointOptions, time.Duration(options.UDPTimeout), localAddresses)
+	ce.client, err = tsubasa.NewClient(tsubasa.ClientOptions{
+		Context:     ctx,
+		Logger:      logger,
+		Dialer:      outboundDialer,
+		Server:      serverAddr,
+		TLSConfig:   tlsConfig,
+		Transport:   transportMode,
+		Config:      cfg,
+		Calibrate:   calibrate,
+		DiscoverMTU: options.DiscoverMTU,
+		Keepalive:   time.Duration(options.Keepalive),
+		Handler:     ce,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return ce, nil
+}
+
+func (c *ClientEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+	switch stage {
+	case adapter.StartStateInitialize:
+		c.deviceOptions.MemoryPressure = oomkiller.MemoryPressure(c.ctx)
+		tunnelDevice, err := device.New(*c.deviceOptions)
+		if err != nil {
+			return err
+		}
+		scope.Add(tunnelDevice.Close)
+		tunnelDevice.SetPacketWriter(c.writePacketBuffers)
+		c.device = tunnelDevice
+		c.deviceOptions = nil
+		scope.Add(c.client.Close)
+	case adapter.StartStateStart:
+		if err := c.device.Start(); err != nil {
+			return E.Cause(err, "start device")
+		}
+		c.deviceStarted.Store(true)
+	case adapter.StartStatePostStart:
+		if c.onDemand {
+			c.client.Suspend()
+		}
+		c.client.Start()
+	}
+	return nil
+}
+
+func (c *ClientEndpoint) WriteInboundBuffers(packetBuffers []*buf.Buffer) error {
+	if !c.deviceStarted.Load() {
+		buf.ReleaseMulti(packetBuffers)
+		return nil
+	}
+	err := c.device.WriteInboundBuffers(packetBuffers)
+	buf.ReleaseMulti(packetBuffers)
+	return err
+}
+
+func (c *ClientEndpoint) FrontHeadroom() int {
+	return c.device.FrontHeadroom()
+}
+
+func (c *ClientEndpoint) InterfaceUpdated(_ context.Context) {
+	c.client.RestartSession()
+}
+
+func (c *ClientEndpoint) OnDemand() bool {
+	return c.onDemand
+}
+
+func (c *ClientEndpoint) SetKeepIdleConnections(keep bool) {
+	if keep {
+		c.client.Resume()
+	} else {
+		c.client.Suspend()
+	}
+}
+
+func (c *ClientEndpoint) waitReady(ctx context.Context) error {
+	if !c.onDemand {
+		if !c.client.Ready() {
+			return E.New("endpoint is not ready yet")
+		}
+		return nil
+	}
+	c.client.Resume()
+	waitCtx, cancel := context.WithTimeout(ctx, C.TCPTimeout)
+	defer cancel()
+	return c.client.WaitReady(waitCtx)
+}
+
+func (c *ClientEndpoint) PreMatchFlow(network string, _ netip.Addr) adapter.PreMatchAction {
+	if network == N.NetworkTCP && c.streamsTCP && c.client.StreamsAvailable() {
+		return adapter.PreMatchContinue
+	}
+	if network == N.NetworkUDP && c.streamsUDP && c.client.DatagramsAvailable() {
+		return adapter.PreMatchContinue
+	}
+	return adapter.PreMatchFlow
+}
+
+func (c *ClientEndpoint) PortAddresses() (netip.Addr, netip.Addr) {
+	return c.device.PortAddresses()
+}
+
+func (c *ClientEndpoint) PortMTU() uint32 {
+	return c.device.PortMTU()
+}
+
+func (c *ClientEndpoint) UpstreamPort() any {
+	return c.device
+}
+
+func (c *ClientEndpoint) AttachReturn(returnPath tun.Return) error {
+	return c.device.AttachReturn(returnPath)
+}
+
+func (c *ClientEndpoint) DetachReturn(returnPath tun.Return) error {
+	return c.device.DetachReturn(returnPath)
+}
+
+func (c *ClientEndpoint) JudgeFlow(network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) tun.FlowVerdict {
+	return c.judgeFlow(c.ctx, "", c.localAddresses, network, source, destination, firstPacket)
+}
+
+func (c *ClientEndpoint) NewDNSPacket(payload []byte, source M.Socksaddr, destination M.Socksaddr, writer N.PacketWriter) {
+	c.newDNSPacket(log.ContextWithNewID(c.ctx), "", payload, source, destination, writer)
+}
+
+func (c *ClientEndpoint) WritePackets(packets [][]byte) error {
+	if c.onDemand {
+		c.client.Resume()
+	}
+	if !c.client.Ready() {
+		return E.New("endpoint is not ready yet")
+	}
+	return c.client.WritePacketBuffers(common.Map(packets, func(packet []byte) *buf.Buffer {
+		packetBuffer := buf.NewSize(len(packet))
+		common.Must1(packetBuffer.Write(packet))
+		return packetBuffer
+	}))
+}
+
+func (c *ClientEndpoint) writePacketBuffers(packetBuffers []*buf.Buffer) error {
+	if c.onDemand {
+		c.client.Resume()
+	}
+	return c.client.WritePacketBuffers(packetBuffers)
+}
+
+func (c *ClientEndpoint) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+	c.newConnection(ctx, "", c.localAddresses, conn, source, destination, onClose)
+}
+
+func (c *ClientEndpoint) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+	c.newPacketConnection(ctx, "", c.localAddresses, conn, source, destination, onClose)
+}
+
+func (c *ClientEndpoint) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	switch network {
+	case N.NetworkTCP:
+		c.logger.InfoContext(ctx, "outbound connection to ", destination)
+	case N.NetworkUDP:
+		c.logger.InfoContext(ctx, "outbound packet connection to ", destination)
+	}
+	if err := c.waitReady(ctx); err != nil {
+		return nil, err
+	}
+	if network == N.NetworkTCP && c.streamsTCP && c.client.StreamsAvailable() {
+		return c.client.OpenStream(destination.String())
+	}
+	if network == N.NetworkUDP && c.streamsUDP && c.client.DatagramsAvailable() {
+		stream, err := c.client.OpenUDP(destination.String())
+		if err != nil {
+			return nil, err
+		}
+		return newDatagramConn(stream, destination), nil
+	}
+	if destination.IsDomain() {
+		destinationAddresses, lookupErr := c.dnsRouter.Lookup(ctx, destination.Fqdn, adapter.DNSQueryOptions{})
+		if lookupErr != nil {
+			return nil, lookupErr
+		}
+		return N.DialSerial(ctx, c.device, network, destination, destinationAddresses)
+	}
+	if !destination.Addr.IsValid() {
+		return nil, E.New("invalid destination: ", destination)
+	}
+	return c.device.DialContext(ctx, network, destination)
+}
+
+func (c *ClientEndpoint) ListenPacketWithDestination(ctx context.Context, destination M.Socksaddr) (net.PacketConn, netip.Addr, error) {
+	c.logger.InfoContext(ctx, "outbound packet connection to ", destination)
+	if err := c.waitReady(ctx); err != nil {
+		return nil, netip.Addr{}, err
+	}
+	if c.streamsUDP && c.client.DatagramsAvailable() {
+		pc := newDatagramPacketConn(c.client.OpenUDP)
+		if destination.IsIP() {
+			return pc, destination.Addr, nil
+		}
+		return pc, netip.Addr{}, nil
+	}
+	if destination.IsDomain() {
+		destinationAddresses, lookupErr := c.dnsRouter.Lookup(ctx, destination.Fqdn, adapter.DNSQueryOptions{})
+		if lookupErr != nil {
+			return nil, netip.Addr{}, lookupErr
+		}
+		packetConn, destinationAddress, listenErr := N.ListenSerial(ctx, c.device, destination, destinationAddresses)
+		if listenErr != nil {
+			return nil, netip.Addr{}, listenErr
+		}
+		return iponly.NewPacketConn(c.logger, packetConn), destinationAddress, nil
+	}
+	packetConn, err := c.device.ListenPacket(ctx, destination)
+	if err != nil {
+		return nil, netip.Addr{}, err
+	}
+	if destination.IsIP() {
+		return iponly.NewPacketConn(c.logger, packetConn), destination.Addr, nil
+	}
+	return iponly.NewPacketConn(c.logger, packetConn), netip.Addr{}, nil
+}
+
+func (c *ClientEndpoint) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	packetConn, destinationAddress, err := c.ListenPacketWithDestination(ctx, destination)
+	if err != nil {
+		return nil, err
+	}
+	if destinationAddress.IsValid() && destination != M.SocksaddrFrom(destinationAddress, destination.Port) {
+		return bufio.NewNATPacketConn(bufio.NewPacketConn(packetConn), M.SocksaddrFrom(destinationAddress, destination.Port), destination), nil
+	}
+	return packetConn, nil
+}
+
+func (c *ClientEndpoint) PreferredDomain(_ *adapter.InboundContext, _ string) bool {
+	return false
+}
+
+func (c *ClientEndpoint) PreferredAddress(_ *adapter.InboundContext, address netip.Addr) bool {
+	if !c.deviceStarted.Load() || !c.client.Ready() {
+		return false
+	}
+	return slices.ContainsFunc(c.localAddresses, func(prefix netip.Prefix) bool {
+		return prefix.Contains(address) && address != prefix.Addr()
+	})
+}

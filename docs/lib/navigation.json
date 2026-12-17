@@ -151,7 +151,9 @@
       "ikev2-client",
       "ikev2-server",
       "masque-client",
-      "masque-server"
+      "masque-server",
+      "tsubasa-client",
+      "tsubasa-server"
     ]
   },
   "configuration/inbound": {

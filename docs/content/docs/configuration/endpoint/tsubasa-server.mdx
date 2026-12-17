@@ -1,0 +1,149 @@
+---
+title: Tsubasa Server
+---
+
+## Structure
+
+```json
+{
+  "type": "tsubasa-server",
+  "tag": "tsubasa-in",
+
+  ... // Listen Fields
+
+  "address": ["10.9.0.1/24"],
+  "password": "secret-passphrase",
+  "users": [
+    {
+      "name": "alice",
+      "password": "alice-password",
+      "address": ["10.9.0.10/32"]
+    }
+  ],
+  "transport": ["udp"],
+  "tls": {},
+  "system": false,
+  "name": "",
+  "mtu": 1380,
+  "wire_mtu": 1452,
+  "udp_mapping": "",
+  "udp_filtering": "",
+  "udp_nat_max": 0,
+  "idle_timeout": "2m",
+  "window": "",
+  "policy": "auto",
+  "disable_pq": false,
+  "obfs": {
+    "enabled": false,
+    "prefix": "none"
+  },
+  "fec": {
+    "enabled": false,
+    "max_gen": 16,
+    "min_redundancy": 1,
+    "max_redundancy": 16,
+    "flush_interval": "25ms",
+    "adapt_interval": "2s",
+    "residual_target": 0.001,
+    "harq": true
+  },
+  "reorder": {
+    "enabled": true,
+    "depth": 256,
+    "hold": "40ms"
+  },
+  "streams": {
+    "tcp": true,
+    "udp": false,
+    "no_tail_repair": false
+  }
+}
+```
+
+## Fields
+
+### Listen Fields
+
+See [Listen Fields](/configuration/shared/listen/) for details.
+
+### address
+
+==Required==
+
+Server tunnel IP prefix list.
+
+### password
+
+Shared server pre-shared passphrase (at least one of `password` or `users` is required).
+
+### users
+
+Per-user credentials and optional source prefix restrictions (`address`). Each entry specifies `name`, `password`, and `address`.
+
+### transport
+
+Enabled listener transports: list of `udp` and/or `tcp`. Defaults to `["udp"]`.
+
+### tls
+
+TLS configuration, see [TLS](/configuration/shared/tls/#inbound). Used for incoming `tcp` fallback connections.
+
+### system
+
+Use system network stack instead of built-in netstack.
+
+### name
+
+Interface name.
+
+### mtu
+
+Tunnel interface MTU. Defaults to `1380`.
+
+### wire_mtu
+
+Outer UDP payload limit in bytes. Defaults to `1452`.
+
+### udp_mapping
+
+UDP NAT mapping behavior: `endpoint_independent`, `address_dependent`, or `address_and_port_dependent`.
+
+### udp_filtering
+
+UDP NAT filtering behavior: `endpoint_independent`, `address_dependent`, or `address_and_port_dependent`.
+
+### udp_nat_max
+
+Maximum number of concurrent UDP NAT entries.
+
+### idle_timeout
+
+Session idle timeout before cleanup. Defaults to `2m`.
+
+### window
+
+Drop-window packet size range in IPv4 total bytes (e.g. `400-1400`, `auto`, `none`, or `0`).
+
+### policy
+
+Sizing policy: `auto` (default), `padup`, or `split`.
+
+### disable_pq
+
+Disable post-quantum ML-KEM-768 key upgrade after handshake.
+
+### obfs
+
+Outer UDP obfuscation settings (`none` or `tls` 5-byte record header prefix).
+
+### fec
+
+Adaptive GF(256) forward error correction and HARQ retransmission settings.
+
+### reorder
+
+Receiver packet reorder buffer settings.
+
+### streams
+
+Reliable multiplexed stream (`tcp`, enabled by default) and unreliable sequenced datagram (`udp`) support over UDP.

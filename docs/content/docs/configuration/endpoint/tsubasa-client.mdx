@@ -1,0 +1,182 @@
+---
+title: Tsubasa Client
+---
+
+## Structure
+
+```json
+{
+  "type": "tsubasa-client",
+  "tag": "tsubasa-out",
+
+  "server": "127.0.0.1",
+  "server_port": 8443,
+  "password": "secret-passphrase",
+  "transport": "udp",
+  "tls": {},
+  "address": ["10.9.0.2/24"],
+  "system": false,
+  "name": "",
+  "mtu": 1380,
+  "wire_mtu": 1452,
+  "udp_mapping": "",
+  "udp_filtering": "",
+  "udp_nat_max": 0,
+  "udp_timeout": "5m",
+  "paths": 1,
+  "calibrate": true,
+  "discover_mtu": false,
+  "keepalive": "25s",
+  "failover": "5s",
+  "window": "",
+  "policy": "auto",
+  "disable_pq": false,
+  "on_demand": false,
+  "obfs": {
+    "enabled": false,
+    "prefix": "none"
+  },
+  "fec": {
+    "enabled": false,
+    "max_gen": 16,
+    "min_redundancy": 1,
+    "max_redundancy": 16,
+    "flush_interval": "25ms",
+    "adapt_interval": "2s",
+    "residual_target": 0.001,
+    "harq": true
+  },
+  "reorder": {
+    "enabled": true,
+    "depth": 256,
+    "hold": "40ms"
+  },
+  "streams": {
+    "tcp": true,
+    "udp": false,
+    "no_tail_repair": false
+  },
+
+  ... // Dial Fields
+}
+```
+
+## Fields
+
+### server
+
+==Required==
+
+Server address.
+
+### server_port
+
+==Required==
+
+Server port.
+
+### password
+
+==Required==
+
+Pre-shared passphrase used with Argon2id key derivation and handshake authentication.
+
+### transport
+
+Transport mode: `udp` (default), `tcp` (TCP/TLS fallback stream), or `auto` (attempts UDP first, falls back to TCP/TLS after handshake timeout).
+
+### tls
+
+TLS configuration, see [TLS](/configuration/shared/tls/#outbound). Used for `tcp` or `auto` transport fallback.
+
+### address
+
+Local tunnel IP prefix list. Defaults to `["10.9.0.2/24"]` when omitted.
+
+### system
+
+Use system network stack instead of built-in netstack.
+
+### name
+
+Interface name.
+
+### mtu
+
+Tunnel interface MTU. Defaults to `1380`.
+
+### wire_mtu
+
+Outer UDP payload limit in bytes. Defaults to `1452`.
+
+### udp_mapping
+
+UDP NAT mapping behavior: `endpoint_independent`, `address_dependent`, or `address_and_port_dependent`.
+
+### udp_filtering
+
+UDP NAT filtering behavior: `endpoint_independent`, `address_dependent`, or `address_and_port_dependent`.
+
+### udp_nat_max
+
+Maximum number of concurrent UDP NAT entries.
+
+### udp_timeout
+
+UDP NAT timeout.
+
+### paths
+
+Number of UDP sub-flows (`1`–`16`). Defaults to `1`.
+
+### calibrate
+
+Run runtime drop-window calibration probe against the server. Enabled by default when `window` is empty.
+
+### discover_mtu
+
+Probe maximum working wire payload size during startup calibration.
+
+### keepalive
+
+Keepalive interval on quiet links.
+
+### failover
+
+Silent-path threshold before failing over traffic to another path. Defaults to `5s`.
+
+### window
+
+Drop-window packet size range in IPv4 total bytes (e.g. `400-1400`, `auto`, `none`, or `0`).
+
+### policy
+
+Sizing policy when shaping packets into `window`: `auto` (default), `padup`, or `split`.
+
+### disable_pq
+
+Disable post-quantum ML-KEM-768 key upgrade after handshake.
+
+### on_demand
+
+Defer session startup until an outbound connection or packet uses the endpoint.
+
+### obfs
+
+Outer UDP obfuscation settings (`none` or `tls` 5-byte record header prefix).
+
+### fec
+
+Adaptive GF(256) forward error correction and HARQ retransmission settings.
+
+### reorder
+
+Receiver packet reorder buffer settings.
+
+### streams
+
+Reliable multiplexed stream (`tcp`, enabled by default) and unreliable sequenced datagram (`udp`) transport options over UDP.
+
+### Dial Fields
+
+See [Dial Fields](/configuration/shared/dial/) for details.
