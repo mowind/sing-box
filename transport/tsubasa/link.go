@@ -314,6 +314,16 @@ func (l *Link) MinRTT() time.Duration {
 	return m
 }
 
+func (l *Link) LastRTT() time.Duration {
+	var m time.Duration
+	for _, p := range l.activeStates() {
+		if r := p.est.LastRTT(); r > 0 && (m == 0 || r < m) {
+			m = r
+		}
+	}
+	return m
+}
+
 func (l *Link) slowestRTT() time.Duration {
 	var m time.Duration
 	for _, p := range l.activeStates() {

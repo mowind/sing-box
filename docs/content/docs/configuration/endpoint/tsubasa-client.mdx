@@ -32,6 +32,7 @@ title: Tsubasa Client
   "policy": "auto",
   "disable_pq": false,
   "on_demand": false,
+  "report_interval": "",
   "obfs": {
     "enabled": false,
     "prefix": "none"
@@ -83,7 +84,7 @@ Pre-shared passphrase used with Argon2id key derivation and handshake authentica
 
 ### transport
 
-Transport mode: `udp` (default), `tcp` (TCP/TLS fallback stream), or `auto` (attempts UDP first, falls back to TCP/TLS after handshake timeout).
+Transport mode: `udp` (default), `tcp` (TCP/TLS fallback stream), or `auto` (attempts UDP first, falls back to TCP/TLS after handshake timeout). When `auto` is in TCP/TLS fallback, it automatically retries UDP on network interface changes, session resume, TCP disconnects, and periodic background probes, promoting back to UDP once a UDP handshake succeeds.
 
 ### tls
 
@@ -161,6 +162,10 @@ Disable post-quantum ML-KEM-768 key upgrade after handshake.
 
 Defer session startup until an outbound connection or packet uses the endpoint.
 
+### report_interval
+
+Optional interval for periodic status summary logs (active transport, RTT, downlink raw loss, FEC recovered ratio, 60-second windowed residual loss, uplink loss, and per-path stats).
+
 ### obfs
 
 Outer UDP obfuscation settings (`none` or `tls` 5-byte record header prefix).
@@ -180,3 +185,23 @@ Reliable multiplexed stream (`tcp`, enabled by default) and unreliable sequenced
 ### Dial Fields
 
 See [Dial Fields](/configuration/shared/dial/) for details.
+
+## Weak-Network & Mobile Recommendations
+
+- **Recommended client baseline**: Enable `fec` (`"enabled": true`, `"residual_target": 0.001`), enable `obfs` (`"enabled": true`, `"prefix": "tls"`), set `"paths": 4`, use `"transport": "auto"` with `"tls"` configured, and keep `"streams": {"tcp": true}`.
+- **High-loss QUIC (`udp/443`) fallback**: Under heavy packet loss, rejecting `udp/443` (QUIC) fast so applications fall back to TCP over `streams.tcp` (rstream BBR + tail repair) often yields higher throughput than tunneling QUIC. Avoid blackholing `udp/443`; use a route `reject` action:
+
+```json
+{
+  "route": {
+    "rules": [
+      {
+        "protocol": "quic",
+        "action": "reject"
+      }
+    ]
+  }
+}
+```
+
+- **IPv4-only tunnel addresses**: With `streams.tcp` active, domain destinations are dialed by the server directly. When traffic falls back to the IP tunnel layer (TCP/TLS fallback or packet-only mode), domain resolution is automatically constrained to the IP address family configured in `address` (`10.9.0.2/24` is IPv4-only by default).

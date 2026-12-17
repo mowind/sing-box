@@ -135,17 +135,18 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 	}
 	ce.deviceOptions = newDeviceOptions(ctx, logger, ce, options.TsubasaEndpointOptions, time.Duration(options.UDPTimeout), localAddresses)
 	ce.client, err = tsubasa.NewClient(tsubasa.ClientOptions{
-		Context:     ctx,
-		Logger:      logger,
-		Dialer:      outboundDialer,
-		Server:      serverAddr,
-		TLSConfig:   tlsConfig,
-		Transport:   transportMode,
-		Config:      cfg,
-		Calibrate:   calibrate,
-		DiscoverMTU: discoverMTU,
-		Keepalive:   time.Duration(options.Keepalive),
-		Handler:     ce,
+		Context:        ctx,
+		Logger:         logger,
+		Dialer:         outboundDialer,
+		Server:         serverAddr,
+		TLSConfig:      tlsConfig,
+		Transport:      transportMode,
+		Config:         cfg,
+		Calibrate:      calibrate,
+		DiscoverMTU:    discoverMTU,
+		Keepalive:      time.Duration(options.Keepalive),
+		ReportInterval: time.Duration(options.ReportInterval),
+		Handler:        ce,
 	})
 	if err != nil {
 		return nil, err
@@ -290,6 +291,14 @@ func (c *ClientEndpoint) NewPacketConnectionEx(ctx context.Context, conn N.Packe
 	c.newPacketConnection(ctx, "", c.localAddresses, conn, source, destination, onClose)
 }
 
+func (c *ClientEndpoint) Status() tsubasa.ClientStatus {
+	return c.client.Status()
+}
+
+func (c *ClientEndpoint) RetryUDP() {
+	c.client.RetryUDP()
+}
+
 func (c *ClientEndpoint) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	switch network {
 	case N.NetworkTCP:
@@ -311,7 +320,7 @@ func (c *ClientEndpoint) DialContext(ctx context.Context, network string, destin
 		return newDatagramConn(stream, destination), nil
 	}
 	if destination.IsDomain() {
-		destinationAddresses, lookupErr := c.dnsRouter.Lookup(ctx, destination.Fqdn, adapter.DNSQueryOptions{})
+		destinationAddresses, lookupErr := c.dnsRouter.Lookup(ctx, destination.Fqdn, tunnelDNSQueryOptions(c.localAddresses))
 		if lookupErr != nil {
 			return nil, lookupErr
 		}
@@ -319,6 +328,9 @@ func (c *ClientEndpoint) DialContext(ctx context.Context, network string, destin
 	}
 	if !destination.Addr.IsValid() {
 		return nil, E.New("invalid destination: ", destination)
+	}
+	if !supportsAddressFamily(c.localAddresses, destination.Addr) {
+		return nil, E.New("tsubasa: destination address family not configured on tunnel: ", destination)
 	}
 	return c.device.DialContext(ctx, network, destination)
 }
@@ -336,7 +348,7 @@ func (c *ClientEndpoint) ListenPacketWithDestination(ctx context.Context, destin
 		return pc, netip.Addr{}, nil
 	}
 	if destination.IsDomain() {
-		destinationAddresses, lookupErr := c.dnsRouter.Lookup(ctx, destination.Fqdn, adapter.DNSQueryOptions{})
+		destinationAddresses, lookupErr := c.dnsRouter.Lookup(ctx, destination.Fqdn, tunnelDNSQueryOptions(c.localAddresses))
 		if lookupErr != nil {
 			return nil, netip.Addr{}, lookupErr
 		}
@@ -345,6 +357,9 @@ func (c *ClientEndpoint) ListenPacketWithDestination(ctx context.Context, destin
 			return nil, netip.Addr{}, listenErr
 		}
 		return iponly.NewPacketConn(c.logger, packetConn), destinationAddress, nil
+	}
+	if destination.Addr.IsValid() && !supportsAddressFamily(c.localAddresses, destination.Addr) {
+		return nil, netip.Addr{}, E.New("tsubasa: destination address family not configured on tunnel: ", destination)
 	}
 	packetConn, err := c.device.ListenPacket(ctx, destination)
 	if err != nil {

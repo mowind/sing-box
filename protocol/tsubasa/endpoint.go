@@ -2,6 +2,7 @@ package tsubasa
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/netip"
 	"os"
@@ -212,6 +213,38 @@ func loopbackAddressFor(address netip.Addr) netip.Addr {
 	return netip.IPv6Loopback()
 }
 
+func tunnelDNSQueryOptions(localAddresses []netip.Prefix) adapter.DNSQueryOptions {
+	var has4, has6 bool
+	for _, p := range localAddresses {
+		if p.Addr().Is4() {
+			has4 = true
+		} else if p.Addr().Is6() {
+			has6 = true
+		}
+	}
+	switch {
+	case has4 && !has6:
+		return adapter.DNSQueryOptions{Strategy: C.DomainStrategyIPv4Only}
+	case has6 && !has4:
+		return adapter.DNSQueryOptions{Strategy: C.DomainStrategyIPv6Only}
+	default:
+		return adapter.DNSQueryOptions{}
+	}
+}
+
+func supportsAddressFamily(localAddresses []netip.Prefix, addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return false
+	}
+	addr = addr.Unmap()
+	for _, p := range localAddresses {
+		if p.Addr().Is4() == addr.Is4() {
+			return true
+		}
+	}
+	return false
+}
+
 type datagramConn struct {
 	stream *rstream.Stream
 	remote M.Socksaddr
@@ -247,7 +280,7 @@ func (c *datagramConn) Read(p []byte) (int, error) {
 }
 
 func (c *datagramConn) Write(p []byte) (int, error) {
-	if err := c.stream.SendDatagram(p); err != nil {
+	if err := c.stream.SendDatagram(p); err != nil && !errors.Is(err, rstream.ErrDatagramTooLarge) {
 		return 0, err
 	}
 	return len(p), nil
@@ -400,7 +433,7 @@ func (c *datagramPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	if err := s.SendDatagram(p); err != nil {
+	if err := s.SendDatagram(p); err != nil && !errors.Is(err, rstream.ErrDatagramTooLarge) {
 		return 0, err
 	}
 	return len(p), nil
@@ -474,7 +507,10 @@ func (c *serverDatagramPacketConn) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, 
 
 func (c *serverDatagramPacketConn) WritePacket(buffer *buf.Buffer, _ M.Socksaddr) error {
 	defer buffer.Release()
-	return c.stream.SendDatagram(buffer.Bytes())
+	if err := c.stream.SendDatagram(buffer.Bytes()); err != nil && !errors.Is(err, rstream.ErrDatagramTooLarge) {
+		return err
+	}
+	return nil
 }
 
 func (c *serverDatagramPacketConn) Close() error                       { return c.stream.Close() }

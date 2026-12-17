@@ -134,11 +134,11 @@ Disable post-quantum ML-KEM-768 key upgrade after handshake.
 
 ### obfs
 
-Outer UDP obfuscation settings (`none` or `tls` 5-byte record header prefix).
+Outer UDP obfuscation settings (`none` or `tls` 5-byte record header prefix). `obfs.enabled` must match the client; `obfs.prefix` is client-side only and does not need to match the server.
 
 ### fec
 
-Adaptive GF(256) forward error correction and HARQ retransmission settings.
+Adaptive GF(256) forward error correction and HARQ retransmission settings. `fec.enabled` must match the client; client `paths` is client-side only and works against a single server UDP port.
 
 ### reorder
 

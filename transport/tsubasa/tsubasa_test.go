@@ -2,15 +2,24 @@ package tsubasa
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
+	"math"
 	"math/rand"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/sagernet/sing-box/transport/tsubasa/fec"
+	"github.com/sagernet/sing-box/transport/tsubasa/rstream"
+	"github.com/sagernet/sing-tun"
+	"github.com/sagernet/sing/common/buf"
+	"github.com/sagernet/sing/common/logger"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 )
 
 func TestDerivePSKAndCache(t *testing.T) {
@@ -729,4 +738,242 @@ func BenchmarkFECReducedDecodeK128M4(b *testing.B) {
 			dec.AddRepair(metas[r], coded[r])
 		}
 	}
+}
+
+func TestResidualLossWindow(t *testing.T) {
+	if _, ok := ResidualLossFraction(0.1, 19, 1, false); ok {
+		t.Fatal("expected insufficient deltaDelivered (<20) to return false")
+	}
+	if _, ok := ResidualLossFraction(0, 100, 1, true); ok {
+		t.Fatal("expected contradictory allZero + deltaRecovered>0 to return false")
+	}
+	r, ok := ResidualLossFraction(0.10, 100, 8, false)
+	if !ok {
+		t.Fatal("expected valid residual loss fraction")
+	}
+	want := (0.10 - 0.08) / (1.0 - 0.08)
+	if math.Abs(r-want) > 1e-9 {
+		t.Fatalf("ResidualLossFraction got %v, want %v", r, want)
+	}
+	if r, ok := ResidualLossCumulative(0.143, 7, 1, false); !ok || math.Abs(r-0.0001666667) > 1e-3 {
+		t.Fatalf("ResidualLossCumulative got (%v, %v)", r, ok)
+	}
+	if _, ok := ResidualLossCumulative(0.1, 4, 0, false); ok {
+		t.Fatal("expected delivered<5 cumulative fallback to return false")
+	}
+
+	w := newResidualWindow(60 * time.Second)
+	t0 := time.Now()
+	// Light traffic cumulative fallback.
+	if r, ok := w.Evaluate(t0, 10, 1, 0.15, true); !ok || r <= 0 || r >= 0.15 {
+		t.Fatalf("expected cumulative residual loss in (0, 0.15), got (%v, %v)", r, ok)
+	}
+	// Sliding window delta calculation over 3s samples.
+	w.Record(t0.Add(3*time.Second), 50, 5, 0.10, true)
+	r, ok = w.Evaluate(t0.Add(6*time.Second), 110, 10, 0.10, true)
+	if !ok || r < 0 || r > 0.05 {
+		t.Fatalf("unexpected windowed residual loss (%v, %v)", r, ok)
+	}
+	// Counter rollback resets window cleanly.
+	if _, ok := w.Evaluate(t0.Add(9*time.Second), 2, 0, 0, true); ok {
+		t.Fatal("expected rollback with delivered=2 to reset window and return false")
+	}
+
+	st := ClientStatus{
+		Ready:              true,
+		Transport:          "udp",
+		RTT:                25 * time.Millisecond,
+		ResidualLoss:       0.002,
+		ResidualLossValid:  true,
+		RecoveredRatio:     0.048,
+		UplinkLoss:         0.01,
+		UplinkLossValid:    true,
+		Link: LinkStats{
+			Delivered:      100,
+			Recovered:      5,
+			InboundLoss:    0.05,
+			InboundSamples: 100,
+			Redundancy:     2,
+			Paths: []PathStat{
+				{ID: 0, Active: true, MinRTT: 25 * time.Millisecond, Loss: 0.01, Known: true},
+				{ID: 1, Active: false, MinRTT: 40 * time.Millisecond, Loss: 0.03, Known: true},
+			},
+		},
+	}
+	formatted := st.Format()
+	for _, sub := range []string{"transport=udp", "rtt=25ms", "down_loss=5.0%", "recovered=4.8%", "residual=0.2%", "up_loss=1.0%", "fec_r=2", "paths=[0:active"} {
+		if !strings.Contains(formatted, sub) {
+			t.Fatalf("Format() missing %q: %s", sub, formatted)
+		}
+	}
+}
+
+type noopServerHandler struct{}
+
+func (noopServerHandler) WriteInboundBuffers(packetBuffers []*buf.Buffer) error {
+	buf.ReleaseMulti(packetBuffers)
+	return nil
+}
+func (noopServerHandler) FrontHeadroom() int { return 0 }
+func (noopServerHandler) NewOutboundQueue(handler func(packetBuffers []*buf.Buffer)) *tun.OutboundQueue {
+	return nil
+}
+func (noopServerHandler) NewStreamConnection(_ context.Context, _ string, conn net.Conn, _ M.Socksaddr, _ M.Socksaddr) {
+	_ = conn.Close()
+}
+func (noopServerHandler) NewDatagramFlow(_ context.Context, _ string, stream *rstream.Stream, _ M.Socksaddr, _ M.Socksaddr) {
+	_ = stream.Close()
+}
+
+type noopClientHandler struct{}
+
+func (noopClientHandler) WriteInboundBuffers(packetBuffers []*buf.Buffer) error {
+	buf.ReleaseMulti(packetBuffers)
+	return nil
+}
+func (noopClientHandler) FrontHeadroom() int { return 0 }
+
+func newAutoRecoveryPair(t *testing.T) (srv *Server, tcpLn net.Listener, addr M.Socksaddr, cli *Client) {
+	t.Helper()
+	psk := DerivePSKCached("auto-recovery-test-secret")
+	cfg := Config{
+		PSK:       psk,
+		DisablePQ: true,
+		Streams:   true,
+		Logger:    logger.NOP(),
+	}
+	var err error
+	srv, err = NewServer(ServerOptions{
+		Context: context.Background(),
+		Logger:  logger.NOP(),
+		Config:  cfg,
+		Handler: noopServerHandler{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	tcpLn, err = net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tcpLn.Close() })
+
+	go func() {
+		for {
+			c, aerr := tcpLn.Accept()
+			if aerr != nil {
+				return
+			}
+			go srv.ServeStreamConn(context.Background(), c)
+		}
+	}()
+
+	tcpAddr := tcpLn.Addr().(*net.TCPAddr)
+	addr = M.SocksaddrFrom(M.AddrFromIP(tcpAddr.IP), uint16(tcpAddr.Port))
+
+	cli, err = NewClient(ClientOptions{
+		Context:        context.Background(),
+		Logger:         logger.NOP(),
+		Dialer:         N.SystemDialer,
+		Server:         addr,
+		Transport:      "auto",
+		Config:         cfg,
+		Calibrate:      false,
+		DiscoverMTU:    false,
+		Keepalive:      time.Second,
+		ReportInterval: 200 * time.Millisecond,
+		Handler:        noopClientHandler{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cli.autoUDPTimeout = 350 * time.Millisecond
+	cli.autoUDPProbeMin = 150 * time.Millisecond
+	cli.autoUDPProbeMax = 300 * time.Millisecond
+	cli.autoUDPRetryCooldown = 200 * time.Millisecond
+	t.Cleanup(func() { _ = cli.Close() })
+	return srv, tcpLn, addr, cli
+}
+
+func waitUntil(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", desc)
+}
+
+func TestClientAutoFallbackAndUDPRecovery(t *testing.T) {
+	srv, _, addr, cli := newAutoRecoveryPair(t)
+	cli.Start()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := cli.WaitReady(ctx); err != nil {
+		t.Fatalf("WaitReady initial TCP fallback failed: %v", err)
+	}
+	waitUntil(t, 2*time.Second, "tcp-fallback active", func() bool {
+		return cli.ActiveTransport() == "tcp-fallback" && cli.Status().Transport == "tcp-fallback"
+	})
+
+	// Now bring UDP up on the same port and expect background probe to promote back to UDP.
+	udpConn, err := net.ListenPacket("udp", addr.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udpConn.Close()
+	go func() {
+		_ = srv.ServePacketConn(context.Background(), udpConn)
+	}()
+
+	waitUntil(t, 5*time.Second, "automatic promotion to udp", func() bool {
+		st := cli.Status()
+		return st.Ready && st.Transport == "udp" && st.RTT > 0 && cli.ActiveTransport() == "udp"
+	})
+}
+
+func TestClientAutoRetryUDPOnRestartAndResume(t *testing.T) {
+	srv, _, addr, cli := newAutoRecoveryPair(t)
+	// Disable background probe to prove RetryUDP and Suspend->Resume trigger immediate recovery.
+	cli.autoUDPProbeMin = 0
+	cli.Start()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := cli.WaitReady(ctx); err != nil {
+		t.Fatalf("WaitReady initial TCP fallback failed: %v", err)
+	}
+	if got := cli.ActiveTransport(); got != "tcp-fallback" {
+		t.Fatalf("expected tcp-fallback, got %q", got)
+	}
+
+	udpConn, err := net.ListenPacket("udp", addr.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udpConn.Close()
+	go func() {
+		_ = srv.ServePacketConn(context.Background(), udpConn)
+	}()
+
+	cli.RetryUDP()
+	waitUntil(t, 5*time.Second, "RetryUDP switch to udp", func() bool {
+		return cli.Ready() && cli.ActiveTransport() == "udp"
+	})
+
+	// Verify Suspend -> Resume also resets to UDP cleanly.
+	cli.Suspend()
+	waitUntil(t, 2*time.Second, "suspended", func() bool {
+		return !cli.Ready() && cli.ActiveTransport() == ""
+	})
+	cli.Resume()
+	waitUntil(t, 5*time.Second, "Resume switch to udp", func() bool {
+		return cli.Ready() && cli.ActiveTransport() == "udp"
+	})
 }

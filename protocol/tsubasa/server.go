@@ -332,7 +332,7 @@ func (s *ServerEndpoint) DialContext(ctx context.Context, network string, destin
 		return nil, E.New("endpoint is not ready yet")
 	}
 	if destination.IsDomain() {
-		destinationAddresses, err := s.dnsRouter.Lookup(ctx, destination.Fqdn, adapter.DNSQueryOptions{})
+		destinationAddresses, err := s.dnsRouter.Lookup(ctx, destination.Fqdn, tunnelDNSQueryOptions(s.localAddresses))
 		if err != nil {
 			return nil, err
 		}
@@ -340,6 +340,9 @@ func (s *ServerEndpoint) DialContext(ctx context.Context, network string, destin
 	}
 	if !destination.Addr.IsValid() {
 		return nil, E.New("invalid destination: ", destination)
+	}
+	if !supportsAddressFamily(s.localAddresses, destination.Addr) {
+		return nil, E.New("tsubasa: destination address family not configured on tunnel: ", destination)
 	}
 	return s.device.DialContext(ctx, network, destination)
 }
@@ -350,7 +353,7 @@ func (s *ServerEndpoint) ListenPacketWithDestination(ctx context.Context, destin
 		return nil, netip.Addr{}, E.New("endpoint is not ready yet")
 	}
 	if destination.IsDomain() {
-		destinationAddresses, err := s.dnsRouter.Lookup(ctx, destination.Fqdn, adapter.DNSQueryOptions{})
+		destinationAddresses, err := s.dnsRouter.Lookup(ctx, destination.Fqdn, tunnelDNSQueryOptions(s.localAddresses))
 		if err != nil {
 			return nil, netip.Addr{}, err
 		}
@@ -359,6 +362,9 @@ func (s *ServerEndpoint) ListenPacketWithDestination(ctx context.Context, destin
 			return nil, netip.Addr{}, err
 		}
 		return iponly.NewPacketConn(s.logger, packetConn), destinationAddress, nil
+	}
+	if destination.Addr.IsValid() && !supportsAddressFamily(s.localAddresses, destination.Addr) {
+		return nil, netip.Addr{}, E.New("tsubasa: destination address family not configured on tunnel: ", destination)
 	}
 	packetConn, err := s.device.ListenPacket(ctx, destination)
 	if err != nil {

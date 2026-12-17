@@ -64,8 +64,9 @@ type TsubasaClientEndpointOptions struct {
 	DiscoverMTU *bool                            `json:"discover_mtu,omitempty"`
 	Keepalive   badoption.Duration               `json:"keepalive,omitempty"`
 	Failover    badoption.Duration               `json:"failover,omitempty"`
-	UDPTimeout  badoption.Duration               `json:"udp_timeout,omitempty"`
-	OnDemand    bool                             `json:"on_demand,omitempty"`
+	UDPTimeout     badoption.Duration               `json:"udp_timeout,omitempty"`
+	OnDemand       bool                             `json:"on_demand,omitempty"`
+	ReportInterval badoption.Duration               `json:"report_interval,omitempty"`
 }
 
 type TsubasaServerUser struct {

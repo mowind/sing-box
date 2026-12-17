@@ -28,6 +28,9 @@ func (c *Conn) MaxDatagram() int { return c.cfg.MaxPacket() - datagramOverhead }
 func (s *Stream) SendDatagram(p []byte) error {
 	c := s.c
 	if len(p) > c.MaxDatagram() {
+		c.mu.Lock()
+		c.dgDropped++
+		c.mu.Unlock()
 		return ErrDatagramTooLarge
 	}
 	s.mu.Lock()

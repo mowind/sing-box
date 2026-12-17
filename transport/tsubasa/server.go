@@ -856,7 +856,9 @@ func (s *Server) closeUDPSession(ss *serverSession) {
 	}
 	ss.cancel()
 	ss.wg.Wait()
-	ss.queue.Close()
+	if ss.queue != nil {
+		ss.queue.Close()
+	}
 	for _, ip := range ss.inners() {
 		s.unregisterIP(ip, ss)
 	}
@@ -955,7 +957,9 @@ func (s *Server) ServeStreamConn(ctx context.Context, conn net.Conn) {
 		close(done)
 		_ = sc.Close()
 		pulse.wait()
-		queue.Close()
+		if queue != nil {
+			queue.Close()
+		}
 		for _, ip := range innerAddrs {
 			s.unregisterIP(ip, sc)
 		}

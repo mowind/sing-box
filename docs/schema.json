@@ -5811,6 +5811,9 @@
             },
             "on_demand": {
               "type": "boolean"
+            },
+            "report_interval": {
+              "$ref": "#/$defs/Duration"
             }
           },
           "required": [
