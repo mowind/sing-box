@@ -47,6 +47,7 @@ type ServerEndpoint struct {
 	tlsConfig      tls.ServerConfig
 	serveUDP       bool
 	serveTCP       bool
+	workers        int
 	server         *tsubasa.Server
 	deviceOptions  *device.Options
 	device         device.Device
@@ -92,6 +93,9 @@ func NewServerEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 			return nil, E.Cause(err, "tsubasa-server")
 		}
 	}
+	if options.Workers < 0 {
+		return nil, E.New("tsubasa-server: workers must not be negative")
+	}
 	cfg.Idle = time.Duration(options.IdleTimeout)
 	for _, user := range options.Users {
 		userPSK, pskErr := resolvePSK(user.Password, user.PSK)
@@ -109,6 +113,7 @@ func NewServerEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 			Name:       user.Name,
 			PSK:        userPSK,
 			AllowedIPs: allowed,
+			Refuse:     user.Refuse,
 		})
 	}
 
@@ -137,6 +142,7 @@ func NewServerEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 		tlsConfig:      tlsConfig,
 		serveUDP:       serveUDP,
 		serveTCP:       serveTCP,
+		workers:        options.Workers,
 		localAddresses: options.Address,
 	}
 	se.server, err = tsubasa.NewServer(tsubasa.ServerOptions{
@@ -200,15 +206,41 @@ func (s *ServerEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) e
 		}
 		scope.Add(s.listener.Close)
 		if s.serveUDP {
-			packetConn, err := s.listener.ListenUDP()
+			workers := max(s.workers, 1)
+			if workers > 1 && !reusePortSupported {
+				s.logger.Warn("tsubasa-server: SO_REUSEPORT multi-worker UDP receive is only supported on Linux; falling back to 1 worker")
+				workers = 1
+			}
+			var listenCfg net.ListenConfig
+			if workers > 1 && reusePortSupported {
+				listenCfg.Control = reusePortControl
+			}
+			packetConn, err := s.listener.ListenUDPWithConfig(listenCfg)
 			if err != nil {
 				return err
 			}
 			scope.Add(packetConn.Close)
+			conns := []net.PacketConn{packetConn}
+			if workers > 1 && reusePortSupported {
+				localAddr := packetConn.LocalAddr().String()
+				udpNetwork := N.NetworkUDP
+				if ua, ok := packetConn.LocalAddr().(*net.UDPAddr); ok && ua.IP.To4() != nil {
+					udpNetwork = "udp4"
+				}
+				for i := 1; i < workers; i++ {
+					extra, perr := s.listener.ListenPacket(net.ListenConfig{Control: reusePortControl}, scope.Context(), udpNetwork, localAddr)
+					if perr != nil {
+						s.logger.Warn("tsubasa-server: extra SO_REUSEPORT worker ", i, " failed: ", perr)
+						break
+					}
+					scope.Add(extra.Close)
+					conns = append(conns, extra)
+				}
+			}
 			s.loopGroup.Add(1)
 			go func() {
 				defer s.loopGroup.Done()
-				_ = s.server.ServePacketConn(scope.Context(), packetConn)
+				_ = s.server.ServePacketConns(scope.Context(), conns)
 			}()
 		}
 		s.started.Store(true)
@@ -242,7 +274,12 @@ func (s *ServerEndpoint) NewStreamConnection(ctx context.Context, user string, c
 	s.loopGroup.Add(1)
 	go func() {
 		defer s.loopGroup.Done()
-		s.newConnection(log.ContextWithNewID(ctx), user, s.localAddresses, conn, source, destination, N.OnceClose(func(_ error) {
+		s.newConnection(log.ContextWithNewID(ctx), user, s.localAddresses, conn, source, destination, N.OnceClose(func(closeErr error) {
+			if closeErr != nil && !E.IsClosedOrCanceled(closeErr) {
+				if st, ok := conn.(*rstream.Stream); ok {
+					st.Reset(3)
+				}
+			}
 			_ = conn.Close()
 		}))
 	}()

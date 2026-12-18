@@ -34,6 +34,12 @@ title: Tsubasa Client
   "disable_pq": false,
   "on_demand": false,
   "report_interval": "",
+  "autotune": "",
+  "cc": {
+    "enabled": false,
+    "delta": 0.5,
+    "compete": false
+  },
   "obfs": {
     "enabled": false,
     "prefix": "none"
@@ -170,6 +176,14 @@ Defer session startup until an outbound connection or packet uses the endpoint. 
 ### report_interval
 
 Optional interval for periodic status summary logs (active transport, RTT, downlink raw loss, FEC recovered ratio, 60-second windowed residual loss, uplink loss, and per-path stats).
+
+### autotune
+
+Optional re-tuning interval (e.g. `30m`). When set, empirically sweeps enabled knobs (`cc.delta`, `fec.min_redundancy`, and `obfs.prefix` between `none` and `tls`) against the experience scorecard and triggers early re-tuning if live score drops sharply.
+
+### cc
+
+Optional delay-based Copa congestion control (`enabled`, `delta`, `compete`) for UDP packet mode.
 
 ### obfs
 

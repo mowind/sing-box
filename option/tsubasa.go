@@ -34,6 +34,12 @@ type TsubasaStreamsOptions struct {
 	NoTailRepair bool  `json:"no_tail_repair,omitempty"`
 }
 
+type TsubasaCCOptions struct {
+	Enabled bool    `json:"enabled,omitempty"`
+	Delta   float64 `json:"delta,omitempty"`
+	Compete bool    `json:"compete,omitempty"`
+}
+
 type TsubasaEndpointOptions struct {
 	System       bool                   `json:"system,omitempty"`
 	Name         string                 `json:"name,omitempty"`
@@ -46,6 +52,7 @@ type TsubasaEndpointOptions struct {
 	FEC          *TsubasaFECOptions     `json:"fec,omitempty"`
 	Reorder      *TsubasaReorderOptions `json:"reorder,omitempty"`
 	Streams      *TsubasaStreamsOptions `json:"streams,omitempty"`
+	CC           *TsubasaCCOptions      `json:"cc,omitempty"`
 	Window       string                 `json:"window,omitempty"`
 	Policy       string                 `json:"policy,omitempty" enum:"auto,padup,split"`
 	DisablePQ    bool                   `json:"disable_pq,omitempty"`
@@ -68,6 +75,7 @@ type TsubasaClientEndpointOptions struct {
 	UDPTimeout     badoption.Duration               `json:"udp_timeout,omitempty"`
 	OnDemand       bool                             `json:"on_demand,omitempty"`
 	ReportInterval badoption.Duration               `json:"report_interval,omitempty"`
+	Autotune       badoption.Duration               `json:"autotune,omitempty"`
 }
 
 type TsubasaServerUser struct {
@@ -75,6 +83,7 @@ type TsubasaServerUser struct {
 	Password string                           `json:"password,omitempty"`
 	PSK      string                           `json:"psk,omitempty"`
 	Address  badoption.Listable[netip.Prefix] `json:"address,omitempty"`
+	Refuse   string                           `json:"refuse,omitempty"`
 }
 
 type TsubasaServerEndpointOptions struct {
@@ -87,4 +96,5 @@ type TsubasaServerEndpointOptions struct {
 	InboundTLSOptionsContainer
 	Address     badoption.Listable[netip.Prefix] `json:"address"`
 	IdleTimeout badoption.Duration               `json:"idle_timeout,omitempty"`
+	Workers     int                              `json:"workers,omitempty"`
 }

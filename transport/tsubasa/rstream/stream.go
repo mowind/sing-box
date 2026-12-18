@@ -168,6 +168,12 @@ func (s *Stream) Reset(code byte) {
 	s.c.signal()
 }
 
+func (s *Stream) ResetReceived() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.resetRecv
+}
+
 func (s *Stream) fail(err error) {
 	s.mu.Lock()
 	if s.err == nil {

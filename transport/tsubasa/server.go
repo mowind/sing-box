@@ -45,7 +45,27 @@ type ServerOptions struct {
 type serverKey struct {
 	name    string
 	allowed []netip.Prefix
+	refuse  string
 	obf     *Obfuscator
+}
+
+type eventLog struct {
+	mu   sync.Mutex
+	n    uint64
+	last time.Time
+}
+
+func (e *eventLog) count(now time.Time) (uint64, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.n++
+	if now.Sub(e.last) < 10*time.Second {
+		return 0, false
+	}
+	n := e.n
+	e.n = 0
+	e.last = now
+	return n, true
 }
 
 func (sk *serverKey) who() string {
@@ -92,13 +112,14 @@ type keyring struct {
 	resp     *Responder
 	reserved []netip.Prefix
 	gate     trialGate
+	refused  eventLog
 }
 
 func newKeyring(cfg Config) *keyring {
 	k := &keyring{}
 	var psks [][]byte
-	add := func(name string, psk []byte, allowed []netip.Prefix) {
-		sk := &serverKey{name: name}
+	add := func(name string, psk []byte, allowed []netip.Prefix, refuse string) {
+		sk := &serverKey{name: name, refuse: refuse}
 		if len(allowed) > 0 {
 			sk.allowed = append([]netip.Prefix(nil), allowed...)
 			k.reserved = append(k.reserved, allowed...)
@@ -110,10 +131,10 @@ func newKeyring(cfg Config) *keyring {
 		psks = append(psks, psk)
 	}
 	if len(cfg.PSK) > 0 || len(cfg.Peers) == 0 {
-		add("", cfg.PSK, nil)
+		add("", cfg.PSK, nil, "")
 	}
 	for _, p := range cfg.Peers {
-		add(p.Name, p.PSK, p.AllowedIPs)
+		add(p.Name, p.PSK, p.AllowedIPs, p.Refuse)
 	}
 	k.resp = NewMultiResponder(psks)
 	caps := DefaultCapabilities
@@ -127,7 +148,7 @@ func newKeyring(cfg Config) *keyring {
 	return k
 }
 
-func (k *keyring) accept(pkt []byte, only int) (resp []byte, sess *Session, key *serverKey, err error) {
+func (k *keyring) accept(pkt []byte, only int, from net.Addr, log logger.ContextLogger) (resp []byte, sess *Session, key *serverKey, err error) {
 	start := time.Now()
 	if only < 0 && !k.gate.open(start) {
 		return nil, nil, nil, errors.New("tsubasa: trial gate exhausted")
@@ -137,12 +158,19 @@ func (k *keyring) accept(pkt []byte, only int) (resp []byte, sess *Session, key 
 		k.gate.spent(time.Since(start), time.Now())
 	}
 	if err != nil {
-		if resp != nil && i >= 0 && i < len(k.keys) {
+		if resp != nil && i >= 0 && i < len(k.keys) && k.keys[i].refuse == "" {
 			return resp, nil, k.keys[i], err
 		}
 		return nil, nil, nil, err
 	}
-	return resp, sess, k.keys[i], nil
+	sk := k.keys[i]
+	if sk.refuse != "" {
+		if n, due := k.refused.count(time.Now()); due && log != nil {
+			log.Warn("tsubasa: refused ", n, " handshake(s), latest from ", from, " as ", sk.who(), ": ", sk.refuse)
+		}
+		return nil, nil, nil, fmt.Errorf("tsubasa: handshake under refused key (%s)", sk.who())
+	}
+	return resp, sess, sk, nil
 }
 
 func (k *keyring) admit(key *serverKey, pkt []byte) bool {
@@ -195,6 +223,7 @@ type Server struct {
 
 	mu       sync.Mutex
 	udpSink  atomic.Pointer[serverUDPSink]
+	udpConns []net.PacketConn
 	sessions map[uint32]*serverSession
 	hints    map[netip.AddrPort]int
 
@@ -216,8 +245,10 @@ type Server struct {
 
 type serverSession struct {
 	srv        *Server
+	sink       *serverUDPSink
 	link       *Link
 	key        *serverKey
+	pacer      *Pacer
 	rb         *ReorderBuffer
 	rbMu       sync.Mutex
 	queue      *tun.OutboundQueue
@@ -229,6 +260,13 @@ type serverSession struct {
 	paths      [MaxPaths]net.Addr
 	last       time.Time
 	innerAddrs []netip.Addr
+}
+
+func (ss *serverSession) udpSink() *serverUDPSink {
+	if ss.sink != nil {
+		return ss.sink
+	}
+	return ss.srv.udpSink.Load()
 }
 
 func (ss *serverSession) touch(path uint8, addr net.Addr) {
@@ -307,12 +345,36 @@ func (ss *serverSession) writePacketBuffers(packetBuffers []*buf.Buffer) {
 	if peer == nil {
 		return
 	}
+	if ss.pacer == nil && len(packetBuffers) > 1 {
+		if sink := ss.udpSink(); sink != nil && sink.batch != nil {
+			wires := make([][]byte, 0, len(packetBuffers))
+			for _, pb := range packetBuffers {
+				ws, err := ss.link.Encode(pb.Bytes())
+				if err != nil {
+					continue
+				}
+				for _, w := range ws {
+					if ss.key.obf != nil {
+						w = ss.key.obf.Wrap(w)
+					}
+					wires = append(wires, w)
+				}
+			}
+			if len(wires) > 0 {
+				_ = sink.batch.writeBatch(wires, peer, false)
+			}
+			return
+		}
+	}
 	for _, pb := range packetBuffers {
 		wires, err := ss.link.Encode(pb.Bytes())
 		if err != nil {
 			continue
 		}
 		for _, w := range wires {
+			if ss.pacer != nil && ss.pacer.Pace(ss.link.PacingRate(), len(w), maxPaceWait) {
+				continue
+			}
 			_, _ = ss.srv.writeUDPTo(ss, w, peer)
 		}
 	}
@@ -362,6 +424,11 @@ func (s *Server) Close() error {
 		sink := s.udpSink.Swap(nil)
 		if sink != nil {
 			_ = sink.conn.Close()
+		}
+		conns := s.udpConns
+		s.udpConns = nil
+		for _, c := range conns {
+			_ = c.Close()
 		}
 		sessions := make([]*serverSession, 0, len(s.sessions))
 		for _, ss := range s.sessions {
@@ -474,18 +541,40 @@ func (s *Server) WritePacketBuffers(packetBuffers []*buf.Buffer, _ bool) error {
 
 // ServePacketConn runs the UDP receive and session management loops until ctx is cancelled.
 func (s *Server) ServePacketConn(ctx context.Context, conn net.PacketConn) error {
-	if rcvBuf := setUDPSocketBuffers(conn); rcvBuf > 0 && rcvBuf < 1<<20 && s.logger != nil {
-		s.logger.Warn("tsubasa: UDP receive buffer capped at ", rcvBuf, " bytes; consider raising net.core.rmem_max or granting CAP_NET_ADMIN")
-	}
-	s.udpSink.Store(&serverUDPSink{
-		conn:  conn,
-		batch: newUDPBatchWriter(conn),
-	})
+	return s.ServePacketConns(ctx, []net.PacketConn{conn})
+}
 
-	stopCancel := context.AfterFunc(ctx, func() { _ = conn.SetReadDeadline(time.Now()) })
-	defer stopCancel()
-	stopSrv := context.AfterFunc(s.ctx, func() { _ = conn.SetReadDeadline(time.Now()) })
-	defer stopSrv()
+// ServePacketConns runs UDP receive loops across one or more bound sockets (for example,
+// SO_REUSEPORT workers on Linux) sharing the same Server session state.
+func (s *Server) ServePacketConns(ctx context.Context, conns []net.PacketConn) error {
+	if len(conns) == 0 {
+		return errors.New("tsubasa: at least one UDP PacketConn is required")
+	}
+	warnedRcv := false
+	for _, conn := range conns {
+		if rcvBuf := setUDPSocketBuffers(conn); !warnedRcv && rcvBuf > 0 && rcvBuf < 1<<20 && s.logger != nil {
+			warnedRcv = true
+			s.logger.Warn("tsubasa: UDP receive buffer capped at ", rcvBuf, " bytes; consider raising net.core.rmem_max or granting CAP_NET_ADMIN")
+		}
+	}
+	s.mu.Lock()
+	s.udpConns = append([]net.PacketConn(nil), conns...)
+	s.mu.Unlock()
+	sinks := make([]*serverUDPSink, len(conns))
+	for i, c := range conns {
+		sinks[i] = &serverUDPSink{
+			conn:  c,
+			batch: newUDPBatchWriter(c),
+		}
+	}
+	s.udpSink.Store(sinks[0])
+
+	for _, c := range conns {
+		stopCancel := context.AfterFunc(ctx, func() { _ = c.SetReadDeadline(time.Now()) })
+		defer stopCancel()
+		stopSrv := context.AfterFunc(s.ctx, func() { _ = c.SetReadDeadline(time.Now()) })
+		defer stopSrv()
+	}
 
 	s.sessionWg.Add(1)
 	go func() {
@@ -493,8 +582,32 @@ func (s *Server) ServePacketConn(ctx context.Context, conn net.PacketConn) error
 		s.reaper(ctx)
 	}()
 
+	var rxWg sync.WaitGroup
+	errs := make(chan error, len(conns))
+	for _, sink := range sinks {
+		rxWg.Add(1)
+		go func(sk *serverUDPSink) {
+			defer rxWg.Done()
+			if err := s.serveOnePacketConn(ctx, sk); err != nil {
+				select {
+				case errs <- err:
+				default:
+				}
+			}
+		}(sink)
+	}
+	rxWg.Wait()
+	select {
+	case err := <-errs:
+		return err
+	default:
+		return nil
+	}
+}
+
+func (s *Server) serveOnePacketConn(ctx context.Context, sink *serverUDPSink) error {
 	rxBuf := make([]byte, 0, maxDatagram)
-	if br := newUDPBatchReader(conn); br != nil {
+	if br := newUDPBatchReader(sink.conn); br != nil {
 		for {
 			n, err := br.readBatch()
 			if err != nil {
@@ -505,25 +618,25 @@ func (s *Server) ServePacketConn(ctx context.Context, conn net.PacketConn) error
 			}
 			now := time.Now()
 			for i := 0; i < n; i++ {
-				s.handleRawUDPPacket(ctx, &rxBuf, br.packet(i), br.addr(i), now)
+				s.handleRawUDPPacket(ctx, sink, &rxBuf, br.packet(i), br.addr(i), now)
 			}
 		}
 	}
 
 	buf := make([]byte, maxDatagram)
 	for {
-		n, addr, err := conn.ReadFrom(buf)
+		n, addr, err := sink.conn.ReadFrom(buf)
 		if err != nil {
 			if ctx.Err() != nil || s.ctx.Err() != nil {
 				return nil
 			}
 			return err
 		}
-		s.handleRawUDPPacket(ctx, &rxBuf, buf[:n], addr, time.Now())
+		s.handleRawUDPPacket(ctx, sink, &rxBuf, buf[:n], addr, time.Now())
 	}
 }
 
-func (s *Server) handleRawUDPPacket(ctx context.Context, rxBuf *[]byte, pkt []byte, addr net.Addr, now time.Time) {
+func (s *Server) handleRawUDPPacket(ctx context.Context, sink *serverUDPSink, rxBuf *[]byte, pkt []byte, addr net.Addr, now time.Time) {
 	key := -1
 	if s.cfg.Obfs {
 		inner, k, ok := s.unwrapUDP(pkt, addr)
@@ -532,7 +645,7 @@ func (s *Server) handleRawUDPPacket(ctx context.Context, rxBuf *[]byte, pkt []by
 		}
 		pkt, key = inner, k
 	}
-	s.handleUDPPacket(ctx, rxBuf, pkt, addr, key, now)
+	s.handleUDPPacket(ctx, sink, rxBuf, pkt, addr, key, now)
 }
 
 func (s *Server) unwrapUDP(pkt []byte, addr net.Addr) (inner []byte, key int, ok bool) {
@@ -598,23 +711,27 @@ func (s *Server) writeUDPTo(ss *serverSession, wire []byte, addr net.Addr) (int,
 	if ss.key.obf != nil {
 		wire = ss.key.obf.Wrap(wire)
 	}
-	sink := s.udpSink.Load()
+	sink := ss.udpSink()
 	if sink == nil {
 		return 0, net.ErrClosed
 	}
 	return sink.conn.WriteTo(wire, addr)
 }
 
-func (s *Server) handleUDPPacket(ctx context.Context, rxBuf *[]byte, pkt []byte, addr net.Addr, key int, now time.Time) {
+func (s *Server) handleUDPPacket(ctx context.Context, sink *serverUDPSink, rxBuf *[]byte, pkt []byte, addr net.Addr, key int, now time.Time) {
 	if IsInit(pkt) {
-		resp, sess, sk, err := s.keys.accept(pkt, key)
+		resp, sess, sk, err := s.keys.accept(pkt, key, addr, s.logger)
 		if err != nil {
 			if resp != nil && sk != nil {
 				if sk.obf != nil {
 					resp = sk.obf.Wrap(resp)
 				}
-				if sink := s.udpSink.Load(); sink != nil {
-					_, _ = sink.conn.WriteTo(resp, addr)
+				replySink := sink
+				if replySink == nil {
+					replySink = s.udpSink.Load()
+				}
+				if replySink != nil {
+					_, _ = replySink.conn.WriteTo(resp, addr)
 				}
 			}
 			return
@@ -629,10 +746,16 @@ func (s *Server) handleUDPPacket(ctx context.Context, rxBuf *[]byte, pkt []byte,
 			rb.AcceptLate(time.Second)
 		}
 		sesCtx, sesCancel := context.WithCancel(s.ctx)
+		var ssPacer *Pacer
+		if s.cfg.CC {
+			ssPacer = NewPacer(0)
+		}
 		ss := &serverSession{
 			srv:    s,
+			sink:   sink,
 			link:   l,
 			key:    sk,
+			pacer:  ssPacer,
 			rb:     rb,
 			done:   make(chan struct{}),
 			cancel: sesCancel,
@@ -918,7 +1041,7 @@ func (s *Server) ServeStreamConn(ctx context.Context, conn net.Conn) {
 	if err != nil {
 		return
 	}
-	resp, sess, sk, err := s.keys.accept(msgBuf[:n], -1)
+	resp, sess, sk, err := s.keys.accept(msgBuf[:n], -1, conn.RemoteAddr(), s.logger)
 	if err != nil {
 		if resp != nil {
 			_ = sc.WriteMsg(resp)
@@ -1065,6 +1188,7 @@ func (s *Server) newServerStreams(ctx context.Context, k streamKey, ss *serverSe
 		defer s.sessionWg.Done()
 		s.watchPath(k.key, peerIP, level, st.conn)
 	}()
+	traceStream(s.logger, fmt.Sprintf("server %v", peer), st.conn)
 	return st
 }
 
@@ -1075,11 +1199,11 @@ func (s *Server) logf(format string, args ...any) {
 }
 
 func (s *Server) sendStream(st *serverStreams, token uint32, p []byte) error {
-	sink := s.udpSink.Load()
+	ss := st.cur.Load()
+	sink := ss.udpSink()
 	if sink == nil {
 		return net.ErrClosed
 	}
-	ss := st.cur.Load()
 	headroom := 0
 	if ss.key.obf != nil {
 		headroom = ObfsOverhead
@@ -1109,11 +1233,11 @@ func (s *Server) sendStreamBatch(st *serverStreams, token uint32, pkts [][]byte)
 	if len(pkts) == 0 {
 		return nil
 	}
-	sink := s.udpSink.Load()
+	ss := st.cur.Load()
+	sink := ss.udpSink()
 	if sink == nil {
 		return net.ErrClosed
 	}
-	ss := st.cur.Load()
 	var addrs [MaxPaths]net.Addr
 	peer := ss.pathsSnapshot(time.Now(), &addrs)
 	if peer == nil {
@@ -1176,7 +1300,12 @@ func (s *Server) sendStreamBatch(st *serverStreams, token uint32, pkts [][]byte)
 		}
 		batch := wires[start:end]
 		if sink.batch != nil {
-			if err := sink.batch.writeBatch(batch, curAddr); err != nil {
+			segment := st.conn.PacketLoss() < segmentMaxLoss
+			err := sink.batch.writeBatch(batch, curAddr, segment)
+			if rerr := sink.batch.takeRefusal(); rerr != nil && s.logger != nil {
+				s.logger.Debug("tsubasa: UDP GSO refused (", rerr, "), falling back to sendmmsg")
+			}
+			if err != nil {
 				*sp = slab[:0]
 				s.txSlabPool.Put(sp)
 				return err

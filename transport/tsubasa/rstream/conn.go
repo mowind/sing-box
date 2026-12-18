@@ -298,6 +298,18 @@ func (c *Conn) Ping() {
 	}
 }
 
+func (c *Conn) Dump() string {
+	r := make(chan string, 1)
+	select {
+	case c.dumpReq <- r:
+		return <-r
+	case <-c.done:
+		return "closed"
+	case <-time.After(time.Second):
+		return "rstream: connection loop did not answer"
+	}
+}
+
 func (c *Conn) note(format string, a ...any) {
 	c.trace[c.traceN%len(c.trace)] = time.Now().Format("15:04:05.000000 ") + fmt.Sprintf(format, a...)
 	c.traceN++
@@ -310,7 +322,19 @@ func (c *Conn) dump(now time.Time) string {
 			fmt.Fprintf(&b, "  | %s\n", c.trace[i%len(c.trace)])
 		}
 	}
-	fmt.Fprintf(&b, "pn %d inflight %d cwnd %d srtt %v minrtt %v", c.pn, c.inflight, c.cc.cwnd(), c.srtt, c.minRTT)
+	fmt.Fprintf(&b, "bbr round %d filled %v app-limited until %d (delivered %d)\n", c.cc.round, c.cc.filled, c.appLimitedUntil, c.delivered)
+	fmt.Fprintf(&b, "pn %d inflight %d cwnd %d unacked %d srtt %v minrtt %v pto#%d probes %d ping %v bbr %d bw %.0f nextSend %v lastRecv %v ago lossTime %v ackDue %v ctrl %d conn sent %d/%d recv %d/%d",
+		c.pn, c.inflight, c.cc.cwnd(), len(c.unacked), c.srtt, c.minRTT, c.ptoCount, c.probesDue, c.pingDue, c.cc.mode, c.cc.bw.get(),
+		c.nextSend.Sub(now), now.Sub(c.lastRecv), !c.lossTime.IsZero(), !c.ackDue.IsZero(), len(c.ctrl), c.connSent, c.connPeerMax, c.connRecvd, c.connRecvMax)
+	c.mu.Lock()
+	for id, s := range c.streams {
+		s.mu.Lock()
+		fmt.Fprintf(&b, "\n  stream %d local %v open %v/%v send base %d next %d buf %d fin %v/%v/%v retx %v peerMax %d | recv next %d high %d max %d fin %v segs %d readBuf %d err %v",
+			id, s.local, s.openSent, s.openAcked, s.sendBase, s.sendNext, s.sendQ.len(), s.writeClosed, s.finSent, s.finAcked, s.retx.r, s.peerMax,
+			s.recvNext, s.recvHigh, s.recvMax, s.finRecv, len(s.segs), s.readQ.len(), s.err)
+		s.mu.Unlock()
+	}
+	c.mu.Unlock()
 	return b.String()
 }
 

@@ -3,23 +3,36 @@
 package tsubasa
 
 import (
+	"encoding/binary"
+	"errors"
 	"net"
 	"sync"
+	"sync/atomic"
+	"unsafe"
 
 	"github.com/sagernet/sing/common"
 	"golang.org/x/net/ipv4"
 	"golang.org/x/net/ipv6"
+	"golang.org/x/sys/unix"
 )
 
 const (
 	batchReadCount   = 64
 	batchReadBufSize = 4096
+
+	gsoMaxSegments = 8
+	gsoMaxBytes    = 65000
+	gsoMinSize     = 1000
 )
 
 type udpBatchWriter struct {
-	v4   *ipv4.PacketConn
-	v6   *ipv6.PacketConn
-	pool sync.Pool
+	v4        *ipv4.PacketConn
+	v6        *ipv6.PacketConn
+	msgsPool  sync.Pool
+	oobPool   sync.Pool
+	noGSO     atomic.Bool
+	refusedMu sync.Mutex
+	refused   error
 }
 
 func newUDPBatchWriter(conn any) *udpBatchWriter {
@@ -28,10 +41,16 @@ func newUDPBatchWriter(conn any) *udpBatchWriter {
 		return nil
 	}
 	w := &udpBatchWriter{
-		pool: sync.Pool{
+		msgsPool: sync.Pool{
 			New: func() any {
 				s := make([]ipv4.Message, 0, 64)
 				return &s
+			},
+		},
+		oobPool: sync.Pool{
+			New: func() any {
+				b := make([]byte, 0, 64*unix.CmsgSpace(2))
+				return &b
 			},
 		},
 	}
@@ -43,17 +62,90 @@ func newUDPBatchWriter(conn any) *udpBatchWriter {
 	return w
 }
 
-func (w *udpBatchWriter) writeBatch(pkts [][]byte, addr net.Addr) error {
+func planGSORuns(pkts [][]byte, segment bool) [][2]int {
+	runs := make([][2]int, 0, len(pkts))
+	for i := 0; i < len(pkts); {
+		j := i + 1
+		if segment && len(pkts[i]) >= gsoMinSize {
+			size, total := len(pkts[i]), len(pkts[i])
+			for j < len(pkts) && j-i < gsoMaxSegments &&
+				len(pkts[j]) <= size && len(pkts[j]) >= gsoMinSize && total+len(pkts[j]) <= gsoMaxBytes {
+				total += len(pkts[j])
+				j++
+				if len(pkts[j-1]) < size {
+					break
+				}
+			}
+		}
+		runs = append(runs, [2]int{i, j})
+		i = j
+	}
+	return runs
+}
+
+func (w *udpBatchWriter) writeBatch(pkts [][]byte, addr net.Addr, segment bool) error {
 	if len(pkts) == 0 {
 		return nil
 	}
-	msgsPtr := w.pool.Get().(*[]ipv4.Message)
+	if !segment || w.noGSO.Load() {
+		return w.send(pkts, addr, false)
+	}
+	err := w.send(pkts, addr, true)
+	if err != nil && !w.noGSO.Load() && gsoRefused(err) {
+		err2 := w.send(pkts, addr, false)
+		if err2 == nil {
+			w.noGSO.Store(true)
+			w.refusedMu.Lock()
+			if w.refused == nil {
+				w.refused = err
+			}
+			w.refusedMu.Unlock()
+		}
+		return err2
+	}
+	return err
+}
+
+func (w *udpBatchWriter) takeRefusal() error {
+	w.refusedMu.Lock()
+	err := w.refused
+	w.refused = nil
+	w.refusedMu.Unlock()
+	return err
+}
+
+func (w *udpBatchWriter) send(pkts [][]byte, addr net.Addr, gso bool) error {
+	msgsPtr := w.msgsPool.Get().(*[]ipv4.Message)
 	msgs := (*msgsPtr)[:0]
-	for _, p := range pkts {
-		msgs = append(msgs, ipv4.Message{
-			Buffers: [][]byte{p},
+	oobPtr := w.oobPool.Get().(*[]byte)
+	oob := (*oobPtr)[:0]
+
+	space := unix.CmsgSpace(2)
+	for i := 0; i < len(pkts); {
+		j := i + 1
+		if gso && len(pkts[i]) >= gsoMinSize {
+			size, total := len(pkts[i]), len(pkts[i])
+			for j < len(pkts) && j-i < gsoMaxSegments &&
+				len(pkts[j]) <= size && len(pkts[j]) >= gsoMinSize && total+len(pkts[j]) <= gsoMaxBytes {
+				total += len(pkts[j])
+				j++
+				if len(pkts[j-1]) < size {
+					break
+				}
+			}
+		}
+		m := ipv4.Message{
+			Buffers: pkts[i:j:j],
 			Addr:    addr,
-		})
+		}
+		if j-i > 1 {
+			start := len(oob)
+			oob = append(oob, make([]byte, space)...)
+			putSegmentSize(oob[start:], len(pkts[i]))
+			m.OOB = oob[start : start+space : start+space]
+		}
+		msgs = append(msgs, m)
+		i = j
 	}
 	ms := msgs
 	var retErr error
@@ -73,8 +165,22 @@ func (w *udpBatchWriter) writeBatch(pkts [][]byte, addr net.Addr) error {
 	}
 	clear(msgs)
 	*msgsPtr = msgs[:0]
-	w.pool.Put(msgsPtr)
+	w.msgsPool.Put(msgsPtr)
+	*oobPtr = oob[:0]
+	w.oobPool.Put(oobPtr)
 	return retErr
+}
+
+func putSegmentSize(c []byte, size int) {
+	h := (*unix.Cmsghdr)(unsafe.Pointer(&c[0]))
+	h.Level = unix.SOL_UDP
+	h.Type = unix.UDP_SEGMENT
+	h.SetLen(unix.CmsgLen(2))
+	binary.NativeEndian.PutUint16(c[unix.CmsgLen(0):], uint16(size))
+}
+
+func gsoRefused(err error) bool {
+	return errors.Is(err, unix.EIO) || errors.Is(err, unix.EINVAL) || errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.EMSGSIZE)
 }
 
 type udpBatchReader struct {

@@ -125,6 +125,14 @@ func buildBaseConfig(opts option.TsubasaEndpointOptions, logger log.ContextLogge
 		noTailRepair = opts.Streams.NoTailRepair
 	}
 
+	var ccEnabled, ccCompete bool
+	var ccDelta float64
+	if opts.CC != nil && opts.CC.Enabled {
+		ccEnabled = true
+		ccDelta = opts.CC.Delta
+		ccCompete = opts.CC.Compete
+	}
+
 	cfg := tsubasa.Config{
 		Win:          win,
 		MaxWire:      wireMTU,
@@ -135,6 +143,9 @@ func buildBaseConfig(opts option.TsubasaEndpointOptions, logger log.ContextLogge
 		Reorder:      reorder,
 		ReorderDepth: reorderDepth,
 		ReorderHold:  reorderHold,
+		CC:           ccEnabled,
+		CCDelta:      ccDelta,
+		CCCompete:    ccCompete,
 		DisablePQ:    opts.DisablePQ,
 		Streams:      streamsTCP || streamsUDP,
 		Datagrams:    streamsUDP,

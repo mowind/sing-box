@@ -76,6 +76,7 @@ type Event struct {
 
 type pathState struct {
 	est    *Estimator
+	copa   *Copa
 	high   uint64
 	highAt time.Time
 	pkts   uint64
@@ -144,7 +145,11 @@ type Link struct {
 
 	sendSeq atomic.Uint32
 
-	pq *pqState
+	ccMu sync.Mutex
+	ccOn atomic.Bool
+
+	pq   *pqState
+	diag *LossDiag
 }
 
 func NewLink(sess *Session, win Window, maxWire int, policy Policy) (*Link, error) {
@@ -170,7 +175,7 @@ func NewLink(sess *Session, win Window, maxWire int, policy Policy) (*Link, erro
 		epoch:       time.Now(),
 	}
 	for i := range l.paths {
-		l.paths[i] = &pathState{est: NewEstimator()}
+		l.paths[i] = &pathState{est: NewEstimator(), copa: NewCopa(0.5)}
 	}
 	l.ps.init()
 	if sess.Has(CapPQ) {
@@ -202,6 +207,25 @@ func (l *Link) EnableFEC(maxGen, redundancy int) {
 	l.maxGen = maxGen
 	l.redundancy = redundancy
 	l.mu.Unlock()
+
+	l.decodeMu.Lock()
+	if l.diag != nil {
+		l.dec.SetGenHook(l.diag.Generation)
+	}
+	l.decodeMu.Unlock()
+}
+
+func (l *Link) SetDiag(d *LossDiag) {
+	l.decodeMu.Lock()
+	l.diag = d
+	if l.dec != nil {
+		if d != nil {
+			l.dec.SetGenHook(d.Generation)
+		} else {
+			l.dec.SetGenHook(nil)
+		}
+	}
+	l.decodeMu.Unlock()
 }
 
 func (l *Link) EnableHARQ(cfg HARQConfig) {
@@ -243,6 +267,57 @@ func (l *Link) EnableObfs(overhead int) {
 	l.obfsOverhead = overhead
 	l.p.Overhead += overhead
 	l.pmu.Unlock()
+}
+
+func (l *Link) EnableCC(delta float64, compete bool) {
+	l.ccMu.Lock()
+	for _, p := range l.paths {
+		if delta > 0 {
+			p.copa.SetBaseDelta(delta)
+		}
+		p.copa.SetCompetitive(compete)
+	}
+	l.ccMu.Unlock()
+	l.ccOn.Store(true)
+}
+
+func (l *Link) SetDelta(d float64) {
+	l.ccMu.Lock()
+	for _, p := range l.paths {
+		p.copa.SetBaseDelta(d)
+	}
+	l.ccMu.Unlock()
+}
+
+func (l *Link) SetCompetitive(on bool) {
+	l.ccMu.Lock()
+	for _, p := range l.paths {
+		p.copa.SetCompetitive(on)
+	}
+	l.ccMu.Unlock()
+}
+
+func (l *Link) PacingRate() float64 {
+	var sum float64
+	l.ccMu.Lock()
+	defer l.ccMu.Unlock()
+	for _, p := range l.activeStates() {
+		if p.est.MinRTT() == 0 {
+			return 0
+		}
+		sum += p.copa.PacingRate()
+	}
+	return sum
+}
+
+func (l *Link) BtlBw() float64 {
+	return l.activeStates()[0].est.BtlBw()
+}
+
+func (l *Link) Delta() float64 {
+	l.ccMu.Lock()
+	defer l.ccMu.Unlock()
+	return l.activeStates()[0].copa.Delta()
 }
 
 func (l *Link) ID() uint32 { return l.sess.ID() }
@@ -878,6 +953,13 @@ func (l *Link) DecodeOnInto(rxBuf, wire []byte, now time.Time, onStream func(tok
 	}
 	pl, pk, err := l.sess.OpenPacketInto(dst, wire)
 	if err != nil {
+		if l.diag != nil {
+			if errors.Is(err, ErrReplay) {
+				l.diag.Replay(false)
+			} else if errors.Is(err, ErrReplayTooOld) {
+				l.diag.Replay(true)
+			}
+		}
 		return nil, pk.Path, rxBuf, err
 	}
 	evs, err := l.postOpen(wire, pk, pl, now, onStream, true)
@@ -893,6 +975,13 @@ func (l *Link) decode(wire []byte) ([]Event, PacketMeta, error) {
 	}
 	pl, pk, err := l.sess.OpenPacketInto(dst, wire)
 	if err != nil {
+		if l.diag != nil {
+			if errors.Is(err, ErrReplay) {
+				l.diag.Replay(false)
+			} else if errors.Is(err, ErrReplayTooOld) {
+				l.diag.Replay(true)
+			}
+		}
 		return nil, pk, err
 	}
 	l.rxBuf = pl
@@ -931,6 +1020,9 @@ func (l *Link) postOpen(wire []byte, pk PacketMeta, pl []byte, now time.Time, on
 			p.owed = true
 		}
 		l.rmu.Unlock()
+		if l.diag != nil && pk.Path == 0 {
+			l.diag.Wire(pk.Number)
+		}
 		l.pathHeard(pk.Path)
 		if perr == nil && l.ps.multi.Load() {
 			switch f.Type {
@@ -987,7 +1079,7 @@ func (l *Link) route(f Frame) []Event {
 		now := time.Now()
 		p := l.paths[f.Ack.Path]
 		l.pathReporting(f.Ack.Path, now)
-		p.est.OnAck(AckSample{
+		sample := p.est.OnAck(AckSample{
 			Ctr:     f.Ack.Ctr,
 			Number:  ParseCounter(f.Ack.Ctr).Number,
 			Packets: f.Ack.Packets,
@@ -995,6 +1087,13 @@ func (l *Link) route(f Frame) []Event {
 			RecvAt:  time.Duration(f.Ack.RecvAt) * time.Microsecond,
 			Hold:    time.Duration(f.Ack.Hold) * time.Microsecond,
 		}, now)
+		if sample.RTT > 0 {
+			minRTT := p.est.MinRTT()
+			l.ccMu.Lock()
+			p.copa.Step(minRTT+sample.Queue, minRTT, now)
+			p.copa.SetBtlBw(p.est.BtlBw())
+			l.ccMu.Unlock()
+		}
 		l.pathAcked(f.Ack.Path, now)
 		return nil
 	case TypeKeepalive:
@@ -1002,6 +1101,9 @@ func (l *Link) route(f Frame) []Event {
 	case TypeStream:
 		return []Event{{Type: EventStream, Data: append([]byte(nil), f.Data...), Token: f.Token}}
 	case TypeFecData:
+		if l.diag != nil {
+			l.diag.GenSeen(f.FecGen)
+		}
 		if l.dec == nil {
 			evs := l.routeInner(f.Data)
 			l.count(evs, false)
@@ -1018,6 +1120,9 @@ func (l *Link) route(f Frame) []Event {
 		}
 		return evs
 	case TypeFecRepair:
+		if l.diag != nil {
+			l.diag.GenSeen(f.FecGen)
+		}
 		if l.dec == nil || int(f.FecK) > fec.MaxGenK {
 			return nil
 		}
@@ -1029,6 +1134,10 @@ func (l *Link) route(f Frame) []Event {
 		}
 		return evs
 	case TypeFecDataR:
+		if l.diag != nil {
+			l.diag.GenSeen(f.FecGen)
+			l.diag.GenSeen(f.FecRGen)
+		}
 		if l.dec == nil {
 			evs := l.routeInner(f.Data)
 			l.count(evs, false)
@@ -1068,10 +1177,19 @@ func (l *Link) count(evs []Event, reconstructed bool) {
 func (l *Link) routeData(f Frame) []Event {
 	switch f.Type {
 	case TypeData:
+		if l.diag != nil {
+			l.diag.App(f.Seq)
+		}
 		return []Event{{Type: EventData, Data: append([]byte(nil), f.Data...), Seq: f.Seq, Ordered: true}}
 	case TypeFrag:
 		if msg, done := l.re.Push(f); done {
+			if l.diag != nil {
+				l.diag.App(f.Seq)
+			}
 			return []Event{{Type: EventData, Data: msg, Seq: f.Seq, Ordered: true}}
+		}
+		if l.diag != nil {
+			l.diag.Frag(f.Seq)
 		}
 	}
 	return nil

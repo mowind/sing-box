@@ -10,7 +10,11 @@ func newUDPBatchWriter(any) *udpBatchWriter {
 	return nil
 }
 
-func (*udpBatchWriter) writeBatch([][]byte, net.Addr) error {
+func (*udpBatchWriter) writeBatch([][]byte, net.Addr, bool) error {
+	return nil
+}
+
+func (*udpBatchWriter) takeRefusal() error {
 	return nil
 }
 

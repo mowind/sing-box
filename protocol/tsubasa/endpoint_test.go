@@ -210,3 +210,35 @@ func TestResolvePSK(t *testing.T) {
 		t.Fatalf("expected (nil, nil) for empty credentials, got (%v, %v)", empty, err)
 	}
 }
+
+func TestStreamResetReceived(t *testing.T) {
+	cli, srv := newTestRStreamPair(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	resetDone := make(chan struct{})
+	go func() {
+		defer close(resetDone)
+		st, err := srv.Accept(ctx)
+		if err != nil {
+			return
+		}
+		st.Reset(3)
+	}()
+
+	st, err := cli.Open("example.com:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	buf := make([]byte, 16)
+	_, err = st.Read(buf)
+	if err == nil {
+		t.Fatal("expected reset error on Read")
+	}
+	<-resetDone
+	if !st.ResetReceived() {
+		t.Fatal("expected ResetReceived() == true after peer Reset")
+	}
+}

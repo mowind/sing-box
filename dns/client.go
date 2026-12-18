@@ -17,6 +17,7 @@ import (
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
+	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/common/task"
 	"github.com/sagernet/sing/contrab/freelru"
 	"github.com/sagernet/sing/contrab/maphash"
@@ -49,6 +50,7 @@ type Client struct {
 	dnsCache          adapter.DNSCacheStore
 	initDNSCacheFunc  func() adapter.DNSCacheStore
 	networkManager    adapter.NetworkManager
+	outboundManager   adapter.OutboundManager
 	logger            logger.ContextLogger
 	cache             *freelru.Cache[dnsCacheKey, *dns.Msg]
 	cacheLock         compatible.Map[dnsExchangeKey, chan struct{}]
@@ -144,15 +146,27 @@ func (c *Client) finishCacheKey(transport adapter.DNSTransport, key dnsCacheKey)
 
 func (c *Client) environmentHash(transport adapter.DNSTransport) uint64 {
 	environmentTransport, withEnvironment := transport.(adapter.DNSTransportWithEnvironment)
-	if !withEnvironment {
+	var detourEnv []string
+	if c.outboundManager != nil {
+		if referrer, hasRef := transport.(adapter.Referrer); hasRef {
+			outbounds, _ := referrer.References()
+			if len(outbounds) > 0 {
+				detourEnv = c.appendDetourEnvironment(outbounds, nil, make(map[string]struct{}))
+			}
+		}
+	}
+	if !withEnvironment && len(detourEnv) == 0 {
 		return 0
 	}
 	var networkEnvironment uint64
-	if c.networkManager != nil {
+	if withEnvironment && c.networkManager != nil {
 		networkEnvironment = c.networkManager.NetworkEnvironment()
 	}
-	environment := environmentTransport.Environment()
-	if len(environment) == 0 {
+	var environment []string
+	if withEnvironment {
+		environment = environmentTransport.Environment()
+	}
+	if len(environment) == 0 && len(detourEnv) == 0 {
 		return networkEnvironment
 	}
 	digest := fnv.New64a()
@@ -160,14 +174,56 @@ func (c *Client) environmentHash(transport adapter.DNSTransport) uint64 {
 		digest.Write([]byte(entry))
 		digest.Write([]byte{0})
 	}
+	if len(detourEnv) > 0 {
+		digest.Write([]byte{2})
+		for _, entry := range detourEnv {
+			digest.Write([]byte(entry))
+			digest.Write([]byte{0})
+		}
+	}
 	var hashBytes [8]byte
 	binary.BigEndian.PutUint64(hashBytes[:], networkEnvironment)
 	digest.Write(hashBytes[:])
 	return digest.Sum64()
 }
 
+func (c *Client) appendDetourEnvironment(tags []string, out []string, visited map[string]struct{}) []string {
+	for _, tag := range tags {
+		if tag == "" {
+			continue
+		}
+		if _, seen := visited[tag]; seen {
+			continue
+		}
+		visited[tag] = struct{}{}
+		outbound, loaded := c.outboundManager.Outbound(tag)
+		if !loaded || outbound == nil {
+			continue
+		}
+		if grp, isGroup := outbound.(adapter.OutboundGroup); isGroup {
+			selected := grp.Selected(N.NetworkTCP)
+			if selected == nil {
+				selected = grp.Selected(N.NetworkUDP)
+			}
+			if selected != nil {
+				out = append(out, tag+"="+selected.Tag())
+				out = c.appendDetourEnvironment([]string{selected.Tag()}, out, visited)
+				continue
+			}
+		}
+		if referrer, hasRef := outbound.(adapter.Referrer); hasRef {
+			refs, _ := referrer.References()
+			if len(refs) > 0 {
+				out = c.appendDetourEnvironment(refs, out, visited)
+			}
+		}
+	}
+	return out
+}
+
 func (c *Client) Start() {
 	c.networkManager = service.FromContext[adapter.NetworkManager](c.ctx)
+	c.outboundManager = service.FromContext[adapter.OutboundManager](c.ctx)
 	if c.initRDRCFunc != nil {
 		c.rdrc = c.initRDRCFunc()
 	}

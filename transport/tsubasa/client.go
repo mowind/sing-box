@@ -89,6 +89,16 @@ type Client struct {
 	drainCheckInterval   time.Duration
 	handler              ClientHandler
 	resWin               *residualWindow
+	diag                 *LossDiag
+	pacer                *Pacer
+	pacerMu              sync.Mutex
+	autoFecMin           atomic.Int64
+	autotuneSettle       time.Duration
+	autotuneMeasure      time.Duration
+	autotuneWatch        time.Duration
+	autotuneWatchSample  time.Duration
+	lastScore            atomic.Int32
+	lastVerdict          atomic.Value
 
 	mu               sync.Mutex
 	suspended        bool
@@ -185,6 +195,8 @@ func NewClient(options ClientOptions) (*Client, error) {
 		drainCheckInterval:   defaultDrainCheck,
 		handler:              options.Handler,
 		resWin:               newResidualWindow(60 * time.Second),
+		diag:                 NewLossDiag(),
+		pacer:                NewPacer(0),
 		stateUpdated:         make(chan struct{}),
 		txBufPool: sync.Pool{
 			New: func() any {
@@ -199,6 +211,7 @@ func NewClient(options ClientOptions) (*Client, error) {
 			},
 		},
 	}
+	c.lastScore.Store(-1)
 	return c, nil
 }
 
@@ -371,6 +384,29 @@ func (c *Client) RestartSession() {
 }
 
 // RetryUDP restarts an active transport="auto" session so UDP is retried immediately.
+func (c *Client) ScoreSummary() (int, string, bool) {
+	sc := int(c.lastScore.Load())
+	if sc < 0 {
+		return 0, "", false
+	}
+	v, _ := c.lastVerdict.Load().(string)
+	return sc, v, true
+}
+
+func (c *Client) Diag() LossDiagSnapshot {
+	if c.diag == nil {
+		return LossDiagSnapshot{}
+	}
+	return c.diag.Snapshot()
+}
+
+func (c *Client) StreamDump() string {
+	if ref := c.streamRef.Load(); ref != nil && ref.conn != nil {
+		return ref.conn.Dump()
+	}
+	return ""
+}
+
 func (c *Client) RetryUDP() {
 	if c.transport == "auto" {
 		c.RestartSession()
@@ -881,6 +917,11 @@ func (c *Client) runUDPSession(connectTimeout time.Duration) (bool, *StreamConn,
 
 func (c *Client) runUDPSessionWith(conn0 net.Conn, l *Link) (bool, *StreamConn, *Link, error) {
 	c.resWin.Reset()
+	c.autoFecMin.Store(0)
+	if c.diag != nil {
+		c.diag.NewSession()
+		l.SetDiag(c.diag)
+	}
 	conns := []net.Conn{conn0}
 	if nPaths := c.cfg.paths(); nPaths > 1 {
 		target := c.server
@@ -1030,6 +1071,14 @@ func (c *Client) runUDPSessionWith(conn0 net.Conn, l *Link) (bool, *StreamConn, 
 		defer wg.Done()
 		c.ackAndPathLoop(sesCtx, conns, l)
 	}()
+
+	if c.cfg.Autotune > 0 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c.autotuneLoop(sesCtx)
+		}()
+	}
 
 	var fbMu sync.Mutex
 	var fbSC *StreamConn
@@ -1275,7 +1324,11 @@ func (c *Client) fecLoops(ctx context.Context, conns []net.Conn, l *Link) {
 		case <-adaptT.C:
 			loss, symbols := l.InboundLossSample()
 			k := int(l.PeerGenerationSize() + 0.5)
-			r := c.cfg.FEC.redundancyFor(loss, symbols, k, c.cfg.FEC.minR())
+			minR := c.cfg.FEC.minR()
+			if am := int(c.autoFecMin.Load()); am > 0 {
+				minR = am
+			}
+			r := c.cfg.FEC.redundancyFor(loss, symbols, k, minR)
 			ppm := int(loss * 1_000_000)
 			_ = c.udpWriteLink(conns, l, l.EncodeFecCfg(r, ppm))
 		case <-harqC:
@@ -1687,14 +1740,71 @@ func (c *Client) WritePacketBuffers(packetBuffers []*buf.Buffer) error {
 	c.udpMu.Lock()
 	ul := c.udpLink
 	conns := c.udpConns
+	writers := c.udpWriters
 	c.udpMu.Unlock()
 	if ul != nil && len(conns) > 0 {
+		if !c.cfg.CC && len(packetBuffers) > 1 && len(writers) > 0 && writers[0] != nil {
+			var wires [][]byte
+			var paths []int
+			for _, pb := range packetBuffers {
+				ws, err := ul.Encode(pb.Bytes())
+				if err != nil {
+					continue
+				}
+				for _, w := range ws {
+					idx := 0
+					if len(conns) > 1 && len(w) >= 12 {
+						meta := ParseCounter(binary.BigEndian.Uint64(w[4:12]))
+						if int(meta.Path) < len(conns) {
+							idx = int(meta.Path)
+						}
+					}
+					wires = append(wires, c.wrapUDP(w))
+					paths = append(paths, idx)
+				}
+			}
+			if len(wires) > 0 {
+				c.udpLastTX.Store(time.Now().UnixNano())
+				start := 0
+				for start < len(wires) {
+					pIdx := paths[start]
+					end := start + 1
+					for end < len(wires) && paths[end] == pIdx {
+						end++
+					}
+					batch := wires[start:end]
+					if pIdx < len(writers) && writers[pIdx] != nil {
+						if err := writers[pIdx].writeBatch(batch, nil, false); err != nil {
+							return err
+						}
+					} else {
+						conn := conns[pIdx]
+						for _, w := range batch {
+							if _, err := conn.Write(w); err != nil {
+								return err
+							}
+						}
+					}
+					start = end
+				}
+			}
+			return nil
+		}
 		for _, pb := range packetBuffers {
 			wires, err := ul.Encode(pb.Bytes())
 			if err != nil {
 				continue
 			}
 			for _, w := range wires {
+				if c.cfg.CC && c.pacer != nil {
+					rate := ul.PacingRate()
+					c.pacerMu.Lock()
+					drop := c.pacer.Pace(rate, len(w), maxPaceWait)
+					c.pacerMu.Unlock()
+					if drop {
+						continue
+					}
+				}
 				if err := c.udpWriteLink(conns, ul, w); err != nil {
 					return err
 				}
@@ -1830,6 +1940,7 @@ func (c *Client) streamConn() *rstream.Conn {
 	c.streams = conn
 	c.streamTk = token
 	c.streamRef.Store(&clientStreamRef{conn: conn, token: token})
+	traceStream(c.logger, "client "+c.server.String(), conn)
 	return conn
 }
 
@@ -1966,7 +2077,15 @@ func (c *Client) sendStreamBatch(token uint32, pkts [][]byte) error {
 		}
 		batch := wires[start:end]
 		if pIdx < len(writers) && writers[pIdx] != nil {
-			if err := writers[pIdx].writeBatch(batch, nil); err != nil && firstErr == nil {
+			segment := true
+			if ref := c.streamRef.Load(); ref != nil && ref.conn != nil {
+				segment = ref.conn.PacketLoss() < segmentMaxLoss
+			}
+			err := writers[pIdx].writeBatch(batch, nil, segment)
+			if rerr := writers[pIdx].takeRefusal(); rerr != nil && c.logger != nil {
+				c.logger.Debug("tsubasa: UDP GSO refused (", rerr, "), falling back to sendmmsg")
+			}
+			if err != nil && firstErr == nil {
 				firstErr = err
 			}
 		} else {

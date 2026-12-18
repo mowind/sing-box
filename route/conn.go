@@ -336,6 +336,11 @@ func (m *ConnectionManager) connectionCopy(ctx context.Context, source net.Conn,
 
 func (m *ConnectionManager) finishConnectionCopy(ctx context.Context, source net.Conn, destination net.Conn, err error, direction bool, done *atomic.Bool, onClose N.CloseHandlerFunc) {
 	if err != nil {
+		if rs, ok := common.Cast[interface{ ResetReceived() bool }](source); ok && rs.ResetReceived() {
+			if tc, ok := common.Cast[*net.TCPConn](destination); ok {
+				_ = tc.SetLinger(0)
+			}
+		}
 		common.Close(source, destination)
 	} else {
 		destinationWriter, _ := N.UnwrapCountWriter(destination, nil)

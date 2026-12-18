@@ -422,6 +422,15 @@ func WilsonUpper(p float64, n int, z float64) float64 {
 	return u
 }
 
+type GenOutcome struct {
+	K         int
+	Sources   int
+	Repairs   int
+	Solved    bool
+	Recovered bool
+	Age       time.Duration
+}
+
 type Decoder struct {
 	gens    map[uint32]*genState
 	order   []uint32
@@ -439,6 +448,11 @@ type Decoder struct {
 	avgK, avgK2      float64
 
 	rebuilt []*genState
+	genHook func(GenOutcome)
+}
+
+func (d *Decoder) SetGenHook(fn func(GenOutcome)) {
+	d.genHook = fn
 }
 
 type genState struct {
@@ -497,6 +511,9 @@ func (d *Decoder) finalize(gs *genState) {
 			d.decayLocked()
 		}
 		d.lmu.Unlock()
+		if d.genHook != nil {
+			d.genHook(GenOutcome{K: 0, Sources: gs.arrived, Repairs: gs.nRepairs})
+		}
 		return
 	}
 	gs.counted = true
@@ -505,6 +522,20 @@ func (d *Decoder) finalize(gs *genState) {
 	d.lossRcv += min(gs.arrived, gs.k)
 	d.decayLocked()
 	d.lmu.Unlock()
+	if d.genHook != nil {
+		var age time.Duration
+		if gs.recovered && !gs.opened.IsZero() && !gs.solvedAt.IsZero() {
+			age = gs.solvedAt.Sub(gs.opened)
+		}
+		d.genHook(GenOutcome{
+			K:         gs.k,
+			Sources:   gs.arrived,
+			Repairs:   gs.nRepairs,
+			Solved:    gs.solved,
+			Recovered: gs.recovered,
+			Age:       age,
+		})
+	}
 }
 
 func (d *Decoder) Loss() float64 {

@@ -22,7 +22,7 @@ const (
 const (
 	defaultAutoWireLossTrigger   = 0.15
 	defaultAutoWireSilentTrigger = 4 * time.Second
-	defaultAutoWireProbeWait     = 3 * time.Second
+	defaultAutoWireProbeWait     = 8 * time.Second
 )
 
 type autoWire struct {
@@ -57,6 +57,10 @@ func (a *autoWire) scrubbed(loss float64, lossValid bool, sinceRX, sinceTX time.
 	return sinceRX >= a.silentTrigger && sinceTX < a.silentTrigger
 }
 
+func (a *autoWire) recovered(loss float64, lossValid bool, sinceRX time.Duration) bool {
+	return sinceRX < a.silentTrigger && (!lossValid || loss < a.lossTrigger)
+}
+
 func (a *autoWire) step(now time.Time, loss float64, lossValid bool, sinceRX, sinceTX time.Duration, probeUp bool) wireAction {
 	switch a.st {
 	case wireUDP:
@@ -70,7 +74,7 @@ func (a *autoWire) step(now time.Time, loss float64, lossValid bool, sinceRX, si
 		case probeUp:
 			a.st = wireFallback
 			return wireActSwitchFallback
-		case !a.scrubbed(loss, lossValid, sinceRX, sinceTX):
+		case a.recovered(loss, lossValid, sinceRX):
 			a.st = wireUDP
 			return wireActStopProbe
 		case now.Sub(a.probeStart) >= a.probeWait:

@@ -89,6 +89,7 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 	cfg.PSK = psk
 	cfg.Paths = options.Paths
 	cfg.Failover = time.Duration(options.Failover)
+	cfg.Autotune = time.Duration(options.Autotune)
 	if transportMode != "tcp" && !cfg.Obfs && !isLoopbackServer(serverAddr) {
 		logger.Warn("tsubasa-client: obfs is disabled for non-loopback UDP transport")
 	}
@@ -305,6 +306,22 @@ func (c *ClientEndpoint) Status() tsubasa.ClientStatus {
 
 func (c *ClientEndpoint) ProxyStatus() any {
 	return c.client.Status().Summary()
+}
+
+func (c *ClientEndpoint) ProxyDiag(includeDump bool) any {
+	out := map[string]any{
+		"loss": c.client.Diag(),
+	}
+	if score, verdict, ok := c.client.ScoreSummary(); ok {
+		out["score"] = score
+		out["verdict"] = verdict
+	}
+	if includeDump {
+		if dump := c.client.StreamDump(); dump != "" {
+			out["stream_dump"] = dump
+		}
+	}
+	return out
 }
 
 func (c *ClientEndpoint) Probe(ctx context.Context) (time.Duration, error) {

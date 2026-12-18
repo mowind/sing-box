@@ -48,6 +48,16 @@ func (p *fakeTsubasaClashProxy) ProxyStatus() any {
 	return p.status
 }
 
+func (p *fakeTsubasaClashProxy) ProxyDiag(includeDump bool) any {
+	out := map[string]any{
+		"loss": map[string]any{"wire_delivered": 100, "wire_lost": 2},
+	}
+	if includeDump {
+		out["stream_dump"] = "pn 10 inflight 0"
+	}
+	return out
+}
+
 func (p *fakeTsubasaClashProxy) RetryUDP() {
 	p.retried.Add(1)
 }
@@ -142,6 +152,21 @@ func TestClashAPIProxyStatusProbeAndRetryUDP(t *testing.T) {
 	require.Equal(t, float64(18), statusObj["rtt_ms"])
 
 	req = httptest.NewRequest(http.MethodGet, "/plain/status", nil)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusNotFound, rec.Code)
+
+	// GET /ts/diag returns diagnostics (with optional stream_dump when dump=true); /plain/diag returns 404.
+	req = httptest.NewRequest(http.MethodGet, "/ts/diag?dump=true", nil)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+	var diagObj map[string]any
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &diagObj))
+	require.NotNil(t, diagObj["loss"])
+	require.Equal(t, "pn 10 inflight 0", diagObj["stream_dump"])
+
+	req = httptest.NewRequest(http.MethodGet, "/plain/diag", nil)
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	require.Equal(t, http.StatusNotFound, rec.Code)

@@ -19,9 +19,11 @@ title: Tsubasa Server
       "name": "alice",
       "password": "alice-password",
       "psk": "",
-      "address": ["10.9.0.10/32"]
+      "address": ["10.9.0.10/32"],
+      "refuse": ""
     }
   ],
+  "workers": 1,
   "transport": ["udp"],
   "tls": {},
   "system": false,
@@ -58,6 +60,11 @@ title: Tsubasa Server
     "tcp": true,
     "udp": false,
     "no_tail_repair": false
+  },
+  "cc": {
+    "enabled": false,
+    "delta": 0.5,
+    "compete": false
   }
 }
 ```
@@ -84,7 +91,11 @@ Pre-derived 32-byte shared key encoded as base64 or 64-character hex (generated 
 
 ### users
 
-Per-user credentials (`password` or `psk`, mutually exclusive) and optional source prefix restrictions (`address`). Each entry specifies `name`, `password` or `psk`, and `address`.
+Per-user credentials (`password` or `psk`, mutually exclusive), optional source prefix restrictions (`address`), and optional revocation reason (`refuse`). When `refuse` is non-empty, handshakes under that user's credential are silently dropped and logged with rate limiting as a revocation tripwire.
+
+### workers
+
+Number of Linux `SO_REUSEPORT` UDP receive workers (`>1` fans inbound UDP across multiple sockets on Linux). Defaults to `1`.
 
 ### transport
 
@@ -153,3 +164,7 @@ Receiver packet reorder buffer settings.
 ### streams
 
 Reliable multiplexed stream (`tcp`, enabled by default) and unreliable sequenced datagram (`udp`) support over UDP.
+
+### cc
+
+Optional delay-based Copa congestion control (`enabled`, `delta`, `compete`) for UDP packet mode.

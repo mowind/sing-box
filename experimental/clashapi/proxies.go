@@ -25,6 +25,10 @@ type proxyStatusProvider interface {
 	ProxyStatus() any
 }
 
+type proxyDiagProvider interface {
+	ProxyDiag(includeDump bool) any
+}
+
 type udpRetryableProxy interface {
 	RetryUDP()
 }
@@ -42,6 +46,7 @@ func proxyRouter(server *Server, router adapter.Router) http.Handler {
 		r.Get("/", getProxy(server))
 		r.Get("/delay", getProxyDelay(server))
 		r.Get("/status", getProxyStatus)
+		r.Get("/diag", getProxyDiag)
 		r.Get("/probe", probeProxy)
 		r.Post("/retry-udp", retryProxyUDP)
 		r.Put("/", updateProxy)
@@ -298,6 +303,18 @@ func getProxyStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	render.JSON(w, r, statusProvider.ProxyStatus())
+}
+
+func getProxyDiag(w http.ResponseWriter, r *http.Request) {
+	proxy := r.Context().Value(CtxKeyProxy).(adapter.Outbound)
+	diagProvider, ok := proxy.(proxyDiagProvider)
+	if !ok {
+		render.Status(r, http.StatusNotFound)
+		render.JSON(w, r, newError("Proxy does not expose diagnostics"))
+		return
+	}
+	includeDump := r.URL.Query().Get("dump") == "true" || r.URL.Query().Get("dump") == "1"
+	render.JSON(w, r, diagProvider.ProxyDiag(includeDump))
 }
 
 func retryProxyUDP(w http.ResponseWriter, r *http.Request) {

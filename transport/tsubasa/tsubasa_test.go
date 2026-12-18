@@ -1416,3 +1416,121 @@ func TestProbeUDPAndTCP(t *testing.T) {
 		_ = srv.Close()
 	}
 }
+
+func TestAutoWireStalledTXAndRecovery(t *testing.T) {
+	aw := newAutoWire(0, 0, 0)
+	if aw.probeWait != 8*time.Second {
+		t.Fatalf("expected default probeWait 8s, got %v", aw.probeWait)
+	}
+	now := time.Now()
+	if act := aw.step(now, 0, false, 5*time.Second, time.Second, false); act != wireActStartProbe {
+		t.Fatalf("expected wireActStartProbe, got %v", act)
+	}
+	// Application stalls TX after entering probing, while RX remains silent.
+	// Must keep probing instead of falsely stopping probe.
+	if act := aw.step(now.Add(2*time.Second), 0, false, 6*time.Second, 5*time.Second, false); act != wireActNone {
+		t.Fatalf("expected wireActNone while TX stalled and RX still silent, got %v", act)
+	}
+	// Probe succeeds even though TX is stalled.
+	if act := aw.step(now.Add(3*time.Second), 0, false, 7*time.Second, 6*time.Second, true); act != wireActSwitchFallback {
+		t.Fatalf("expected wireActSwitchFallback, got %v", act)
+	}
+	if aw.st != wireFallback {
+		t.Fatalf("expected wireFallback state, got %v", aw.st)
+	}
+
+	// Verify actual UDP RX recovery cancels probing cleanly.
+	aw2 := newAutoWire(0, 0, 0)
+	if act := aw2.step(now, 0.25, true, 5*time.Second, time.Second, false); act != wireActStartProbe {
+		t.Fatalf("expected wireActStartProbe, got %v", act)
+	}
+	if act := aw2.step(now.Add(time.Second), 0.01, true, 50*time.Millisecond, 50*time.Millisecond, false); act != wireActStopProbe {
+		t.Fatalf("expected wireActStopProbe on real UDP recovery, got %v", act)
+	}
+	if aw2.st != wireUDP {
+		t.Fatalf("expected return to wireUDP, got %v", aw2.st)
+	}
+}
+
+func TestRefusedUserTripwireAndMultiSocketServe(t *testing.T) {
+	goodPSK := DerivePSKCached("valid-user-secret")
+	revokedPSK := DerivePSKCached("revoked-user-secret")
+	srvCfg := Config{
+		DisablePQ: true,
+		Logger:    logger.NOP(),
+		Peers: []Peer{
+			{Name: "alice", PSK: goodPSK},
+			{Name: "leaked", PSK: revokedPSK, Refuse: "compromised device"},
+		},
+	}
+	srv, err := NewServer(ServerOptions{
+		Context: context.Background(),
+		Logger:  logger.NOP(),
+		Config:  srvCfg,
+		Handler: noopServerHandler{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	// Serve across 2 UDP sockets simultaneously via ServePacketConns.
+	pc1, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pc2, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc1.Close()
+	defer pc2.Close()
+
+	go func() {
+		_ = srv.ServePacketConns(context.Background(), []net.PacketConn{pc1, pc2})
+	}()
+
+	tcpLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcpLn.Close()
+	go func() {
+		for {
+			c, aerr := tcpLn.Accept()
+			if aerr != nil {
+				return
+			}
+			go srv.ServeStreamConn(context.Background(), c)
+		}
+	}()
+
+	ua1 := pc1.LocalAddr().(*net.UDPAddr)
+	addr1 := M.SocksaddrFrom(M.AddrFromIP(ua1.IP), uint16(ua1.Port))
+	ua2 := pc2.LocalAddr().(*net.UDPAddr)
+	addr2 := M.SocksaddrFrom(M.AddrFromIP(ua2.IP), uint16(ua2.Port))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if _, err := Probe(ctx, N.SystemDialer, addr1, Config{PSK: goodPSK, DisablePQ: true}, "udp", nil); err != nil {
+		t.Fatalf("valid user probe on socket 1 failed: %v", err)
+	}
+	if _, err := Probe(ctx, N.SystemDialer, addr2, Config{PSK: goodPSK, DisablePQ: true}, "udp", nil); err != nil {
+		t.Fatalf("valid user probe on socket 2 failed: %v", err)
+	}
+
+	// Revoked user key must stay silent (time out on UDP and fail on TCP).
+	badCtx, badCancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer badCancel()
+	if _, err := Probe(badCtx, N.SystemDialer, addr1, Config{PSK: revokedPSK, DisablePQ: true}, "udp", nil); err == nil {
+		t.Fatal("expected refused user UDP probe to fail silently")
+	}
+
+	ta := tcpLn.Addr().(*net.TCPAddr)
+	tcpAddr := M.SocksaddrFrom(M.AddrFromIP(ta.IP), uint16(ta.Port))
+	badTCPCtx, badTCPCancel := context.WithTimeout(context.Background(), time.Second)
+	defer badTCPCancel()
+	if _, err := Probe(badTCPCtx, N.SystemDialer, tcpAddr, Config{PSK: revokedPSK, DisablePQ: true}, "tcp", nil); err == nil {
+		t.Fatal("expected refused user TCP probe to fail")
+	}
+}

@@ -14,6 +14,7 @@ const (
 	DefaultMTU     = 1380
 	DefaultWireMTU = 1452
 	maxDatagram    = 65535
+	segmentMaxLoss = 0.05
 )
 
 type FECConfig struct {
@@ -120,6 +121,7 @@ type Peer struct {
 	Name       string
 	PSK        []byte
 	AllowedIPs []netip.Prefix
+	Refuse     string
 }
 
 type Config struct {
@@ -137,6 +139,10 @@ type Config struct {
 	ReorderDepth int
 	ReorderHold  time.Duration
 	Paths        int
+	CC           bool
+	CCDelta      float64
+	CCCompete    bool
+	Autotune     time.Duration
 	DisablePQ    bool
 	Streams      bool
 	Datagrams    bool
@@ -193,8 +199,11 @@ func (c Config) Validate() error {
 	if err := c.validatePeers(); err != nil {
 		return err
 	}
-	if c.Idle < 0 || c.Failover < 0 || c.ReorderHold < 0 {
+	if c.Idle < 0 || c.Failover < 0 || c.ReorderHold < 0 || c.Autotune < 0 {
 		return fmt.Errorf("tsubasa: durations must not be negative")
+	}
+	if c.CCDelta < 0 {
+		return fmt.Errorf("tsubasa: cc delta must not be negative")
 	}
 	if c.ReorderDepth < 0 {
 		return fmt.Errorf("tsubasa: reorder depth must not be negative")
@@ -285,6 +294,9 @@ func (c Config) newLink(sess *Session) (*Link, error) {
 	}
 	if c.Obfs {
 		l.EnableObfs(ObfsOverhead)
+	}
+	if c.CC {
+		l.EnableCC(c.CCDelta, c.CCCompete)
 	}
 	return l, nil
 }
