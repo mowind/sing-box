@@ -1,6 +1,7 @@
 package tsubasa
 
 import (
+	"bytes"
 	"context"
 	"net"
 	"net/netip"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/transport/tsubasa"
 	"github.com/sagernet/sing-box/transport/tsubasa/rstream"
 	"github.com/sagernet/sing/common/buf"
 	M "github.com/sagernet/sing/common/metadata"
@@ -185,5 +187,26 @@ func TestTunnelDNSQueryOptionsAndAddressFamily(t *testing.T) {
 	}
 	if supportsAddressFamily(dual, netip.Addr{}) {
 		t.Fatal("invalid addr should be rejected")
+	}
+}
+
+func TestResolvePSK(t *testing.T) {
+	pwKey, err := resolvePSK("endpoint-resolve-test", "")
+	if err != nil {
+		t.Fatalf("resolvePSK password failed: %v", err)
+	}
+	pskKey, err := resolvePSK("", tsubasa.FormatPSK(pwKey))
+	if err != nil {
+		t.Fatalf("resolvePSK psk failed: %v", err)
+	}
+	if !bytes.Equal(pwKey, pskKey) {
+		t.Fatal("password and formatted PSK resolved to different keys")
+	}
+	if _, err := resolvePSK("a", tsubasa.FormatPSK(pwKey)); err == nil {
+		t.Fatal("expected error when both password and psk are set")
+	}
+	empty, err := resolvePSK("", "")
+	if err != nil || empty != nil {
+		t.Fatalf("expected (nil, nil) for empty credentials, got (%v, %v)", empty, err)
 	}
 }

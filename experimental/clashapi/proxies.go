@@ -21,6 +21,18 @@ import (
 	"github.com/go-chi/render"
 )
 
+type proxyStatusProvider interface {
+	ProxyStatus() any
+}
+
+type udpRetryableProxy interface {
+	RetryUDP()
+}
+
+type nativeProbeProxy interface {
+	Probe(ctx context.Context) (time.Duration, error)
+}
+
 func proxyRouter(server *Server, router adapter.Router) http.Handler {
 	r := chi.NewRouter()
 	r.Get("/", getProxies(server))
@@ -29,6 +41,9 @@ func proxyRouter(server *Server, router adapter.Router) http.Handler {
 		r.Use(parseProxyName, findProxyByName(server))
 		r.Get("/", getProxy(server))
 		r.Get("/delay", getProxyDelay(server))
+		r.Get("/status", getProxyStatus)
+		r.Get("/probe", probeProxy)
+		r.Post("/retry-udp", retryProxyUDP)
 		r.Put("/", updateProxy)
 	})
 	return r
@@ -83,6 +98,9 @@ func proxyInfo(server *Server, detour adapter.Outbound) *badjson.JSONObject {
 		}
 		info.Put("now", now)
 		info.Put("all", group.All())
+	}
+	if statusProvider, ok := detour.(proxyStatusProvider); ok {
+		info.Put("status", statusProvider.ProxyStatus())
 	}
 	return &info
 }
@@ -269,4 +287,64 @@ func getProxyDelay(server *Server) func(w http.ResponseWriter, r *http.Request) 
 			"delay": delay,
 		})
 	}
+}
+
+func getProxyStatus(w http.ResponseWriter, r *http.Request) {
+	proxy := r.Context().Value(CtxKeyProxy).(adapter.Outbound)
+	statusProvider, ok := proxy.(proxyStatusProvider)
+	if !ok {
+		render.Status(r, http.StatusNotFound)
+		render.JSON(w, r, newError("Proxy does not expose live status"))
+		return
+	}
+	render.JSON(w, r, statusProvider.ProxyStatus())
+}
+
+func retryProxyUDP(w http.ResponseWriter, r *http.Request) {
+	proxy := r.Context().Value(CtxKeyProxy).(adapter.Outbound)
+	retryable, ok := proxy.(udpRetryableProxy)
+	if !ok {
+		render.Status(r, http.StatusBadRequest)
+		render.JSON(w, r, newError("Proxy does not support UDP retry"))
+		return
+	}
+	retryable.RetryUDP()
+	render.NoContent(w, r)
+}
+
+func probeProxy(w http.ResponseWriter, r *http.Request) {
+	proxy := r.Context().Value(CtxKeyProxy).(adapter.Outbound)
+	prober, ok := proxy.(nativeProbeProxy)
+	if !ok {
+		render.Status(r, http.StatusBadRequest)
+		render.JSON(w, r, newError("Proxy does not support native probe"))
+		return
+	}
+	timeoutMS := int64(5000)
+	if raw := r.URL.Query().Get("timeout"); raw != "" {
+		parsed, err := strconv.ParseInt(raw, 10, 32)
+		if err != nil || parsed <= 0 {
+			render.Status(r, http.StatusBadRequest)
+			render.JSON(w, r, ErrBadRequest)
+			return
+		}
+		timeoutMS = parsed
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(timeoutMS)*time.Millisecond)
+	defer cancel()
+
+	rtt, err := prober.Probe(ctx)
+	if ctx.Err() != nil {
+		render.Status(r, http.StatusGatewayTimeout)
+		render.JSON(w, r, ErrRequestTimeout)
+		return
+	}
+	if err != nil {
+		render.Status(r, http.StatusServiceUnavailable)
+		render.JSON(w, r, newError(err.Error()))
+		return
+	}
+	render.JSON(w, r, render.M{
+		"delay": rtt.Milliseconds(),
+	})
 }

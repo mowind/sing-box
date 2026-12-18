@@ -316,6 +316,12 @@ func (c *Conn) dump(now time.Time) string {
 
 func (c *Conn) Done() <-chan struct{} { return c.done }
 
+func (c *Conn) StreamsOpen() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.streams)
+}
+
 func (c *Conn) Open(addr string) (*Stream, error) {
 	if len(addr) > 255 {
 		return nil, errors.New("rstream: address too long")
@@ -940,6 +946,9 @@ func (c *Conn) queueAckFrequency() {
 }
 
 func ackEveryFor(cwnd, maxPacket int) int {
+	if maxPacket <= 0 {
+		return ackEvery
+	}
 	return min(max(cwnd/(4*maxPacket), 1), ackEvery)
 }
 

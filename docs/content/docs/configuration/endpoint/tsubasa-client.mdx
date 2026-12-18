@@ -12,6 +12,7 @@ title: Tsubasa Client
   "server": "127.0.0.1",
   "server_port": 8443,
   "password": "secret-passphrase",
+  "psk": "",
   "transport": "udp",
   "tls": {},
   "address": ["10.9.0.2/24"],
@@ -78,13 +79,17 @@ Server port.
 
 ### password
 
-==Required==
+==Required== (unless `psk` is set)
 
-Pre-shared passphrase used with Argon2id key derivation and handshake authentication.
+Pre-shared passphrase used with Argon2id key derivation and handshake authentication. Mutually exclusive with `psk`.
+
+### psk
+
+Pre-derived 32-byte pre-shared key encoded as base64 or 64-character hex. Useful on memory-constrained targets (such as iOS `NEPacketTunnelProvider`) to skip the 64 MiB Argon2id derivation at startup. Can be derived or randomly generated with `sing-box generate tsubasa-psk [password]`. Mutually exclusive with `password`.
 
 ### transport
 
-Transport mode: `udp` (default), `tcp` (TCP/TLS fallback stream), or `auto` (attempts UDP first, falls back to TCP/TLS after handshake timeout). When `auto` is in TCP/TLS fallback, it automatically retries UDP on network interface changes, session resume, TCP disconnects, and periodic background probes, promoting back to UDP once a UDP handshake succeeds.
+Transport mode: `udp` (default), `tcp` (TCP/TLS fallback stream), or `auto` (attempts UDP first, falls back to TCP/TLS after handshake timeout). When `auto` is active over UDP, sustained post-FEC loss or inbound silence while sending also triggers a background TCP/TLS probe and falls back automatically. When `auto` is in TCP/TLS fallback, it automatically retries UDP on network interface changes, session resume, TCP disconnects, and periodic background probes, promoting back to UDP once a UDP handshake succeeds.
 
 ### tls
 
@@ -160,7 +165,7 @@ Disable post-quantum ML-KEM-768 key upgrade after handshake.
 
 ### on_demand
 
-Defer session startup until an outbound connection or packet uses the endpoint.
+Defer session startup until an outbound connection or packet uses the endpoint. When an active session becomes unreferenced, it gracefully drains open reliable streams and waits for user data traffic to go quiet before suspending.
 
 ### report_interval
 

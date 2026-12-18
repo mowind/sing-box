@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -53,8 +54,12 @@ type ClientEndpoint struct {
 }
 
 func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.TsubasaClientEndpointOptions) (adapter.Endpoint, error) {
-	if options.Password == "" {
-		return nil, E.New("tsubasa-client: missing password")
+	psk, err := resolvePSK(options.Password, options.PSK)
+	if err != nil {
+		return nil, E.Cause(err, "tsubasa-client")
+	}
+	if psk == nil {
+		return nil, E.New("tsubasa-client: missing password or psk")
 	}
 	serverAddr := options.ServerOptions.Build()
 	if !serverAddr.IsValid() {
@@ -81,9 +86,12 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 	if err != nil {
 		return nil, err
 	}
-	cfg.PSK = tsubasa.DerivePSKCached(options.Password)
+	cfg.PSK = psk
 	cfg.Paths = options.Paths
 	cfg.Failover = time.Duration(options.Failover)
+	if transportMode != "tcp" && !cfg.Obfs && !isLoopbackServer(serverAddr) {
+		logger.Warn("tsubasa-client: obfs is disabled for non-loopback UDP transport")
+	}
 
 	outboundDialer, err := dialer.NewWithOptions(dialer.Options{
 		Context:          ctx,
@@ -207,7 +215,7 @@ func (c *ClientEndpoint) SetKeepIdleConnections(keep bool) {
 	if keep {
 		c.client.Resume()
 	} else {
-		c.client.Suspend()
+		c.client.Drain()
 	}
 }
 
@@ -295,6 +303,14 @@ func (c *ClientEndpoint) Status() tsubasa.ClientStatus {
 	return c.client.Status()
 }
 
+func (c *ClientEndpoint) ProxyStatus() any {
+	return c.client.Status().Summary()
+}
+
+func (c *ClientEndpoint) Probe(ctx context.Context) (time.Duration, error) {
+	return c.client.Probe(ctx)
+}
+
 func (c *ClientEndpoint) RetryUDP() {
 	c.client.RetryUDP()
 }
@@ -380,6 +396,13 @@ func (c *ClientEndpoint) ListenPacket(ctx context.Context, destination M.Socksad
 		return bufio.NewNATPacketConn(bufio.NewPacketConn(packetConn), M.SocksaddrFrom(destinationAddress, destination.Port), destination), nil
 	}
 	return packetConn, nil
+}
+
+func isLoopbackServer(server M.Socksaddr) bool {
+	if server.Addr.IsValid() {
+		return server.Addr.Unmap().IsLoopback()
+	}
+	return strings.EqualFold(server.Fqdn, "localhost")
 }
 
 func (c *ClientEndpoint) PreferredDomain(_ *adapter.InboundContext, _ string) bool {

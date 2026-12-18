@@ -38,6 +38,9 @@ const (
 	autoUDPProbeMax        = 5 * time.Minute
 	autoUDPRetryCooldown   = 30 * time.Second
 	residualSampleInterval = 3 * time.Second
+	defaultDrainQuiet      = time.Minute
+	defaultDrainMaxLinger  = 10 * time.Minute
+	defaultDrainCheck      = 5 * time.Second
 )
 
 type ClientHandler interface {
@@ -77,18 +80,27 @@ type Client struct {
 	autoUDPTimeout       time.Duration
 	autoUDPProbeMin      time.Duration
 	autoUDPProbeMax      time.Duration
-	autoUDPRetryCooldown time.Duration
+	autoUDPRetryCooldown  time.Duration
+	autoWireLossTrigger   float64
+	autoWireSilentTrigger time.Duration
+	autoWireProbeWait     time.Duration
+	drainQuiet            time.Duration
+	drainMaxLinger       time.Duration
+	drainCheckInterval   time.Duration
 	handler              ClientHandler
 	resWin               *residualWindow
 
-	mu              sync.Mutex
-	suspended       bool
-	restarting      bool
-	ready           bool
-	activeTransport string
-	lastError       error
-	stateUpdated    chan struct{}
-	loopDone        chan struct{}
+	mu               sync.Mutex
+	suspended        bool
+	draining         bool
+	drainCancel      context.CancelFunc
+	restarting       bool
+	ready            bool
+	activeTransport  string
+	lastError        error
+	stateUpdated     chan struct{}
+	loopDone         chan struct{}
+	lastDataActivity atomic.Int64
 
 	// Active UDP session state
 	udpMu       sync.Mutex
@@ -164,7 +176,13 @@ func NewClient(options ClientOptions) (*Client, error) {
 		autoUDPTimeout:       autoUDPTimeout,
 		autoUDPProbeMin:      autoUDPProbeMin,
 		autoUDPProbeMax:      autoUDPProbeMax,
-		autoUDPRetryCooldown: autoUDPRetryCooldown,
+		autoUDPRetryCooldown:  autoUDPRetryCooldown,
+		autoWireLossTrigger:   defaultAutoWireLossTrigger,
+		autoWireSilentTrigger: defaultAutoWireSilentTrigger,
+		autoWireProbeWait:     defaultAutoWireProbeWait,
+		drainQuiet:            defaultDrainQuiet,
+		drainMaxLinger:       defaultDrainMaxLinger,
+		drainCheckInterval:   defaultDrainCheck,
 		handler:              options.Handler,
 		resWin:               newResidualWindow(60 * time.Second),
 		stateUpdated:         make(chan struct{}),
@@ -190,6 +208,9 @@ func (c *Client) Start() {
 }
 
 func (c *Client) Close() error {
+	c.mu.Lock()
+	c.cancelDrainLocked()
+	c.mu.Unlock()
 	c.cancel()
 	if c.loopDone != nil {
 		<-c.loopDone
@@ -228,8 +249,34 @@ func (c *Client) WaitReady(ctx context.Context) error {
 	}
 }
 
+func (c *Client) touchDataActivity() {
+	c.lastDataActivity.Store(time.Now().UnixNano())
+}
+
+// StreamsOpen returns the number of active reliable streams on this client.
+func (c *Client) StreamsOpen() int {
+	if ref := c.streamRef.Load(); ref != nil && ref.conn != nil {
+		return ref.conn.StreamsOpen()
+	}
+	return 0
+}
+
+func (c *Client) cancelDrainLocked() {
+	if c.drainCancel != nil {
+		c.drainCancel()
+		c.drainCancel = nil
+	}
+	c.draining = false
+}
+
+func (c *Client) isDataQuiet(now time.Time) bool {
+	last := c.lastDataActivity.Load()
+	return last == 0 || now.Sub(time.Unix(0, last)) >= c.drainQuiet
+}
+
 func (c *Client) Suspend() {
 	c.mu.Lock()
+	c.cancelDrainLocked()
 	if !c.suspended {
 		c.suspended = true
 		c.ready = false
@@ -240,8 +287,71 @@ func (c *Client) Suspend() {
 	c.closeCurrentTransport()
 }
 
+// Drain gracefully suspends the session once active streams finish and user
+// data goes quiet (or after drainMaxLinger). Repeated calls are idempotent.
+func (c *Client) Drain() {
+	now := time.Now()
+	c.mu.Lock()
+	if c.suspended || c.draining {
+		c.mu.Unlock()
+		return
+	}
+	if !c.ready || (c.StreamsOpen() == 0 && c.isDataQuiet(now)) {
+		c.mu.Unlock()
+		c.Suspend()
+		return
+	}
+	c.draining = true
+	drainCtx, drainCancel := context.WithCancel(c.ctx)
+	c.drainCancel = drainCancel
+	c.mu.Unlock()
+	if c.logger != nil {
+		c.logger.Debug("tsubasa: draining active session before suspend")
+	}
+	go c.drainLoop(drainCtx)
+}
+
+func (c *Client) drainLoop(ctx context.Context) {
+	interval := c.drainCheckInterval
+	if interval <= 0 {
+		interval = defaultDrainCheck
+	}
+	deadline := time.Now().Add(c.drainMaxLinger)
+	tick := time.NewTicker(interval)
+	defer tick.Stop()
+	for {
+		var now time.Time
+		select {
+		case <-ctx.Done():
+			return
+		case now = <-tick.C:
+		}
+		if !(c.StreamsOpen() == 0 && c.isDataQuiet(now)) && !now.After(deadline) {
+			continue
+		}
+		c.mu.Lock()
+		if !c.draining || ctx.Err() != nil {
+			c.mu.Unlock()
+			return
+		}
+		c.draining = false
+		c.drainCancel = nil
+		c.suspended = true
+		c.ready = false
+		c.activeTransport = ""
+		c.notifyStateLocked()
+		c.mu.Unlock()
+		c.closeCurrentTransport()
+		if c.logger != nil {
+			c.logger.Debug("tsubasa: drained session suspended")
+		}
+		return
+	}
+}
+
 func (c *Client) Resume() {
 	c.mu.Lock()
+	c.cancelDrainLocked()
 	if c.suspended {
 		c.suspended = false
 		c.notifyStateLocked()
@@ -251,6 +361,7 @@ func (c *Client) Resume() {
 
 func (c *Client) RestartSession() {
 	c.mu.Lock()
+	c.cancelDrainLocked()
 	c.restarting = true
 	c.ready = false
 	c.activeTransport = ""
@@ -277,11 +388,13 @@ func (c *Client) ActiveTransport() string {
 func (c *Client) Status() ClientStatus {
 	c.mu.Lock()
 	ready := c.ready
+	draining := c.draining
 	tp := c.activeTransport
 	c.mu.Unlock()
 
 	st := ClientStatus{
 		Ready:     ready,
+		Draining:  draining,
 		Transport: tp,
 	}
 
@@ -405,9 +518,14 @@ func (c *Client) run() {
 	var tcpFallbackAt time.Time
 	var promotedConn net.Conn
 	var promotedLink *Link
+	var fallbackSC *StreamConn
+	var fallbackLink *Link
 	defer func() {
 		if promotedConn != nil {
 			_ = promotedConn.Close()
+		}
+		if fallbackSC != nil {
+			_ = fallbackSC.Close()
 		}
 	}()
 	backoff := streamReconnectMin
@@ -423,6 +541,11 @@ func (c *Client) run() {
 				_ = promotedConn.Close()
 				promotedConn = nil
 				promotedLink = nil
+			}
+			if fallbackSC != nil {
+				_ = fallbackSC.Close()
+				fallbackSC = nil
+				fallbackLink = nil
 			}
 			if c.transport == "auto" {
 				useTCP = false
@@ -442,6 +565,11 @@ func (c *Client) run() {
 				promotedConn = nil
 				promotedLink = nil
 			}
+			if fallbackSC != nil {
+				_ = fallbackSC.Close()
+				fallbackSC = nil
+				fallbackLink = nil
+			}
 			if c.transport == "auto" {
 				useTCP = false
 				tcpFallbackAt = time.Time{}
@@ -449,7 +577,9 @@ func (c *Client) run() {
 			backoff = streamReconnectMin
 		}
 		if useTCP {
-			established, pConn, pLink, err := c.runTCPSession()
+			fbSC, fbLink := fallbackSC, fallbackLink
+			fallbackSC, fallbackLink = nil, nil
+			established, pConn, pLink, err := c.runTCPSessionWith(fbSC, fbLink)
 			if c.ctx.Err() != nil {
 				if pConn != nil {
 					_ = pConn.Close()
@@ -490,20 +620,35 @@ func (c *Client) run() {
 		}
 
 		var established bool
+		var fbSC *StreamConn
+		var fbLink *Link
 		var err error
 		if promotedConn != nil && promotedLink != nil {
 			conn0, l := promotedConn, promotedLink
 			promotedConn, promotedLink = nil, nil
-			established, err = c.runUDPSessionWith(conn0, l)
+			established, fbSC, fbLink, err = c.runUDPSessionWith(conn0, l)
 		} else {
 			var timeout time.Duration
 			if c.transport == "auto" {
 				timeout = c.autoUDPTimeout
 			}
-			established, err = c.runUDPSession(timeout)
+			established, fbSC, fbLink, err = c.runUDPSession(timeout)
 		}
 		if c.ctx.Err() != nil {
+			if fbSC != nil {
+				_ = fbSC.Close()
+			}
 			return
+		}
+		if fbSC != nil && fbLink != nil {
+			c.setReady(false, "", nil)
+			c.closeStreams()
+			fallbackSC = fbSC
+			fallbackLink = fbLink
+			useTCP = true
+			tcpFallbackAt = time.Now()
+			backoff = streamReconnectMin
+			continue
 		}
 		if !established && c.transport == "auto" {
 			c.logger.Info("UDP handshake timed out or failed, falling back to TCP/TLS transport")
@@ -718,7 +863,7 @@ func (c *Client) runUDPPQ(ctx context.Context, conn net.Conn, l *Link) error {
 	return nil
 }
 
-func (c *Client) runUDPSession(connectTimeout time.Duration) (bool, error) {
+func (c *Client) runUDPSession(connectTimeout time.Duration) (bool, *StreamConn, *Link, error) {
 	dialCtx := c.ctx
 	var cancelDial context.CancelFunc
 	if connectTimeout > 0 {
@@ -729,12 +874,12 @@ func (c *Client) runUDPSession(connectTimeout time.Duration) (bool, error) {
 		cancelDial()
 	}
 	if err != nil {
-		return false, err
+		return false, nil, nil, err
 	}
 	return c.runUDPSessionWith(conn0, l)
 }
 
-func (c *Client) runUDPSessionWith(conn0 net.Conn, l *Link) (bool, error) {
+func (c *Client) runUDPSessionWith(conn0 net.Conn, l *Link) (bool, *StreamConn, *Link, error) {
 	c.resWin.Reset()
 	conns := []net.Conn{conn0}
 	if nPaths := c.cfg.paths(); nPaths > 1 {
@@ -886,10 +1031,26 @@ func (c *Client) runUDPSessionWith(conn0 net.Conn, l *Link) (bool, error) {
 		c.ackAndPathLoop(sesCtx, conns, l)
 	}()
 
+	var fbMu sync.Mutex
+	var fbSC *StreamConn
+	var fbLink *Link
+
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		if err := c.keepaliveAndFailoverLoop(sesCtx, conns, l); err != nil && sesCtx.Err() == nil {
+		sc, link, err := c.keepaliveAndFailoverLoop(sesCtx, conns, l)
+		if sc != nil && link != nil {
+			fbMu.Lock()
+			fbSC = sc
+			fbLink = link
+			fbMu.Unlock()
+			select {
+			case errs <- nil:
+			default:
+			}
+			return
+		}
+		if err != nil && sesCtx.Err() == nil {
 			select {
 			case errs <- err:
 			default:
@@ -924,7 +1085,15 @@ func (c *Client) runUDPSessionWith(conn0 net.Conn, l *Link) (bool, error) {
 	c.udpCalib = nil
 	c.udpMu.Unlock()
 
-	return true, sessionErr
+	fbMu.Lock()
+	outSC, outLink := fbSC, fbLink
+	fbMu.Unlock()
+	if c.ctx.Err() != nil && outSC != nil {
+		_ = outSC.Close()
+		outSC = nil
+		outLink = nil
+	}
+	return true, outSC, outLink, sessionErr
 }
 
 func (c *Client) udpWrite(conn net.Conn, sealed []byte) (int, error) {
@@ -1070,6 +1239,9 @@ func (c *Client) reorderLoop(ctx context.Context, rb *ReorderBuffer) {
 }
 
 func (c *Client) emitInboundPackets(pkts [][]byte) {
+	if len(pkts) > 0 {
+		c.touchDataActivity()
+	}
 	headroom := c.handler.FrontHeadroom()
 	buffers := make([]*buf.Buffer, len(pkts))
 	for i, pkt := range pkts {
@@ -1138,17 +1310,51 @@ func (c *Client) ackAndPathLoop(ctx context.Context, conns []net.Conn, l *Link) 
 	}
 }
 
-func (c *Client) keepaliveAndFailoverLoop(ctx context.Context, conns []net.Conn, l *Link) error {
+func (c *Client) keepaliveAndFailoverLoop(ctx context.Context, conns []net.Conn, l *Link) (*StreamConn, *Link, error) {
 	checkEvery := min(c.keepalive, time.Second)
+	var aw *autoWire
+	if c.transport == "auto" {
+		aw = newAutoWire(c.autoWireLossTrigger, c.autoWireSilentTrigger, c.autoWireProbeWait)
+		if c.autoWireSilentTrigger > 0 {
+			checkEvery = min(checkEvery, max(c.autoWireSilentTrigger/2, 25*time.Millisecond))
+		}
+		if c.autoWireProbeWait > 0 {
+			checkEvery = min(checkEvery, max(c.autoWireProbeWait/2, 25*time.Millisecond))
+		}
+	}
 	t := time.NewTicker(checkEvery)
 	defer t.Stop()
 	lastKA := time.Now()
 	lastSample := time.Now()
 	failover := c.cfg.failover()
+
+	var probeMu sync.Mutex
+	var probeCancel context.CancelFunc
+	var probeSC *StreamConn
+	var probeLink *Link
+	var probeWg sync.WaitGroup
+	stopProbe := func() {
+		probeMu.Lock()
+		cancel := probeCancel
+		sc := probeSC
+		probeCancel = nil
+		probeSC = nil
+		probeLink = nil
+		probeMu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		if sc != nil {
+			_ = sc.Close()
+		}
+		probeWg.Wait()
+	}
+	defer stopProbe()
+
 	for {
 		select {
 		case <-ctx.Done():
-			return nil
+			return nil, nil, nil
 		case now := <-t.C:
 			lastTX := time.Unix(0, c.udpLastTX.Load())
 			lastRX := time.Unix(0, c.udpLastRX.Load())
@@ -1156,13 +1362,70 @@ func (c *Client) keepaliveAndFailoverLoop(ctx context.Context, conns []net.Conn,
 				lastKA = now
 				_ = c.udpWriteLink(conns, l, l.Keepalive())
 			}
+			loss, symbols := l.InboundLossSample()
 			if now.Sub(lastSample) >= residualSampleInterval {
 				lastSample = now
-				loss, symbols := l.InboundLossSample()
 				c.resWin.Record(now, l.nDelivered.Load(), l.nRecovered.Load(), loss, symbols > 0)
 			}
-			if lastTX.After(lastRX) && now.Sub(lastRX) >= failover && now.Sub(lastTX) < failover {
-				return errors.New("tsubasa: inbound silence timeout, reconnecting")
+			if aw != nil {
+				effLoss := loss
+				effLossValid := symbols >= 50
+				if c.cfg.FEC.Enabled {
+					effLoss, effLossValid = c.resWin.Evaluate(now, l.nDelivered.Load(), l.nRecovered.Load(), loss, symbols > 0)
+				}
+				probeMu.Lock()
+				probeUp := probeSC != nil
+				probeMu.Unlock()
+				switch aw.step(now, effLoss, effLossValid, now.Sub(lastRX), now.Sub(lastTX), probeUp) {
+				case wireActStartProbe:
+					stopProbe()
+					probeCtx, cancel := context.WithTimeout(ctx, aw.probeWait)
+					probeMu.Lock()
+					probeCancel = cancel
+					probeMu.Unlock()
+					probeWg.Add(1)
+					go func(pctx context.Context, pcancel context.CancelFunc) {
+						defer probeWg.Done()
+						defer pcancel()
+						sc, link, err := c.dialTCPHandshake(pctx)
+						if err != nil {
+							return
+						}
+						probeMu.Lock()
+						if pctx.Err() == nil && probeCancel != nil && probeSC == nil {
+							probeSC = sc
+							probeLink = link
+							sc = nil
+						}
+						probeMu.Unlock()
+						if sc != nil {
+							_ = sc.Close()
+						}
+					}(probeCtx, cancel)
+				case wireActSwitchFallback:
+					probeMu.Lock()
+					sc, link := probeSC, probeLink
+					cancel := probeCancel
+					probeSC = nil
+					probeLink = nil
+					probeCancel = nil
+					probeMu.Unlock()
+					if cancel != nil {
+						cancel()
+					}
+					probeWg.Wait()
+					if sc != nil && link != nil {
+						if c.logger != nil {
+							c.logger.Info("tsubasa: UDP degraded in auto mode, switching to TCP/TLS fallback")
+						}
+						return sc, link, nil
+					}
+				case wireActStopProbe:
+					stopProbe()
+				}
+			}
+			if (aw == nil || aw.st != wireProbing) && lastTX.After(lastRX) && now.Sub(lastRX) >= failover && now.Sub(lastTX) < failover {
+				return nil, nil, errors.New("tsubasa: inbound silence timeout, reconnecting")
 			}
 		}
 	}
@@ -1184,93 +1447,76 @@ func (c *Client) statusReportLoop(ctx context.Context) {
 	}
 }
 
-func (c *Client) runTCPSession() (bool, net.Conn, *Link, error) {
-	dialCtx, cancelDial := context.WithTimeout(c.ctx, streamHandshakeTimeout)
+func (c *Client) dialTCPHandshake(ctx context.Context) (*StreamConn, *Link, error) {
+	dialCtx, cancelDial := context.WithTimeout(ctx, streamHandshakeTimeout)
+	defer cancelDial()
 	rawConn, err := c.dialer.DialContext(dialCtx, N.NetworkTCP, c.server)
 	if err != nil {
-		cancelDial()
-		return false, nil, nil, err
+		return nil, nil, err
+	}
+	stopCancel := context.AfterFunc(ctx, func() { _ = rawConn.Close() })
+	fail := func(ferr error) (*StreamConn, *Link, error) {
+		stopCancel()
+		_ = rawConn.Close()
+		return nil, nil, ferr
 	}
 	if c.tlsConfig != nil {
 		tlsConn, tlsErr := tls.ClientHandshake(dialCtx, rawConn, c.tlsConfig)
 		if tlsErr != nil {
-			cancelDial()
-			_ = rawConn.Close()
-			return false, nil, nil, tlsErr
+			return fail(tlsErr)
 		}
 		rawConn = tlsConn
 	}
 	sc := NewStreamConn(rawConn, maxDatagram)
-	deadline, _ := dialCtx.Deadline()
-	if err := rawConn.SetDeadline(deadline); err != nil {
-		cancelDial()
-		_ = rawConn.Close()
-		return false, nil, nil, err
+	if deadline, ok := dialCtx.Deadline(); ok {
+		if err := rawConn.SetDeadline(deadline); err != nil {
+			return fail(err)
+		}
 	}
 
 	init, err := c.cfg.newInitiator()
 	if err != nil {
-		cancelDial()
-		_ = rawConn.Close()
-		return false, nil, nil, err
+		return fail(err)
 	}
 	hello, err := init.Hello()
 	if err != nil {
-		cancelDial()
-		_ = rawConn.Close()
-		return false, nil, nil, err
+		return fail(err)
 	}
 	if err := sc.WriteMsg(hello); err != nil {
-		cancelDial()
-		_ = rawConn.Close()
-		return false, nil, nil, err
+		return fail(err)
 	}
 	hsBuf := make([]byte, maxDatagram)
 	n, err := sc.ReadMsg(hsBuf)
 	if err != nil {
-		cancelDial()
-		_ = rawConn.Close()
-		return false, nil, nil, err
+		return fail(err)
 	}
 	sess, err := init.Finish(hsBuf[:n])
 	if err != nil {
-		cancelDial()
-		_ = rawConn.Close()
-		return false, nil, nil, err
+		return fail(err)
 	}
 	l, err := NewLink(sess, Window{}, MaxUDPPayload, PolicyAuto)
 	if err != nil {
-		cancelDial()
-		_ = rawConn.Close()
-		return false, nil, nil, err
+		return fail(err)
 	}
 	l.SetLossless()
 
 	if l.PQPending() {
 		first, pqErr := l.PQInitiate()
 		if pqErr != nil {
-			cancelDial()
-			_ = rawConn.Close()
-			return false, nil, nil, pqErr
+			return fail(pqErr)
 		}
 		for _, w := range first {
 			if err := sc.WriteMsg(w); err != nil {
-				cancelDial()
-				_ = rawConn.Close()
-				return false, nil, nil, err
+				return fail(err)
 			}
 		}
 		for l.PQPending() {
 			if err := l.PQErr(); err != nil {
-				cancelDial()
-				_ = rawConn.Close()
-				return false, nil, nil, err
+				return fail(err)
 			}
 			pn, err := sc.ReadMsg(hsBuf)
 			if err != nil {
-				cancelDial()
-				_ = rawConn.Close()
-				return false, nil, nil, err
+				return fail(err)
 			}
 			evs, err := l.Decode(hsBuf[:pn])
 			if err != nil {
@@ -1280,19 +1526,35 @@ func (c *Client) runTCPSession() (bool, net.Conn, *Link, error) {
 				if ev.Type == EventReply {
 					for _, w := range ev.Reply {
 						if err := sc.WriteMsg(w); err != nil {
-							cancelDial()
-							_ = rawConn.Close()
-							return false, nil, nil, err
+							return fail(err)
 						}
 					}
 				}
 			}
 		}
 	}
-	cancelDial()
+	if !stopCancel() {
+		_ = rawConn.Close()
+		return nil, nil, ctx.Err()
+	}
 	if err := rawConn.SetDeadline(time.Time{}); err != nil {
 		_ = rawConn.Close()
-		return false, nil, nil, err
+		return nil, nil, err
+	}
+	return sc, l, nil
+}
+
+func (c *Client) runTCPSession() (bool, net.Conn, *Link, error) {
+	return c.runTCPSessionWith(nil, nil)
+}
+
+func (c *Client) runTCPSessionWith(sc *StreamConn, l *Link) (bool, net.Conn, *Link, error) {
+	if sc == nil || l == nil {
+		var err error
+		sc, l, err = c.dialTCPHandshake(c.ctx)
+		if err != nil {
+			return false, nil, nil, err
+		}
 	}
 
 	c.tcpMu.Lock()
@@ -1418,6 +1680,9 @@ func (c *Client) runTCPSession() (bool, net.Conn, *Link, error) {
 
 func (c *Client) WritePacketBuffers(packetBuffers []*buf.Buffer) error {
 	defer buf.ReleaseMulti(packetBuffers)
+	if len(packetBuffers) > 0 {
+		c.touchDataActivity()
+	}
 
 	c.udpMu.Lock()
 	ul := c.udpLink
@@ -1488,7 +1753,11 @@ func (c *Client) OpenStream(addr string) (net.Conn, error) {
 	if cs == nil {
 		return nil, ErrNoStreams
 	}
-	return cs.Open(addr)
+	st, err := cs.Open(addr)
+	if err == nil {
+		c.touchDataActivity()
+	}
+	return st, err
 }
 
 func (c *Client) OpenUDP(addr string) (*rstream.Stream, error) {
@@ -1499,7 +1768,11 @@ func (c *Client) OpenUDP(addr string) (*rstream.Stream, error) {
 	if cs == nil {
 		return nil, ErrNoStreams
 	}
-	return cs.Open(udpStreamPrefix + addr)
+	st, err := cs.Open(udpStreamPrefix + addr)
+	if err == nil {
+		c.touchDataActivity()
+	}
+	return st, err
 }
 
 func (c *Client) streamConn() *rstream.Conn {

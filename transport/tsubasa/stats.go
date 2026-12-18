@@ -47,6 +47,7 @@ func (l *Link) Stats() LinkStats {
 
 type ClientStatus struct {
 	Ready              bool
+	Draining           bool
 	Transport          string // "", "udp", "tcp", "tcp-fallback"
 	SessionID          uint32
 	PQ                 bool
@@ -92,6 +93,9 @@ func (s ClientStatus) Format() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "tsubasa: status transport=%s rtt=%s down_loss=%s recovered=%s residual=%s up_loss=%s",
 		tp, rttStr, downLoss, recStr, resStr, upLoss)
+	if s.Draining {
+		b.WriteString(" draining=true")
+	}
 	if s.Link.Redundancy > 0 {
 		fmt.Fprintf(&b, " fec_r=%d", s.Link.Redundancy)
 	}
@@ -120,6 +124,105 @@ func (s ClientStatus) Format() string {
 		b.WriteByte(']')
 	}
 	return b.String()
+}
+
+type PathStatSummary struct {
+	ID       uint8   `json:"id"`
+	Active   bool    `json:"active"`
+	Dead     bool    `json:"dead"`
+	MinRTTMS int64   `json:"min_rtt_ms"`
+	Loss     float64 `json:"loss,omitempty"`
+	Known    bool    `json:"known"`
+	Sent     uint64  `json:"sent"`
+	Recv     uint64  `json:"recv"`
+}
+
+type StreamStatsSummary struct {
+	SRTTMS     int64   `json:"srtt_ms"`
+	MinRTTMS   int64   `json:"min_rtt_ms"`
+	Bandwidth  float64 `json:"bandwidth"`
+	Cwnd       int     `json:"cwnd"`
+	Inflight   int     `json:"inflight"`
+	Streams    int     `json:"streams"`
+	PacketLoss float64 `json:"packet_loss"`
+	Mode       string  `json:"mode,omitempty"`
+	Resume     string  `json:"resume,omitempty"`
+}
+
+type ClientStatusSummary struct {
+	Ready              bool                `json:"ready"`
+	Draining           bool                `json:"draining,omitempty"`
+	Transport          string              `json:"transport,omitempty"`
+	SessionID          uint32              `json:"session_id,omitempty"`
+	PQ                 bool                `json:"pq"`
+	StreamsAvailable   bool                `json:"streams_available"`
+	DatagramsAvailable bool                `json:"datagrams_available"`
+	RTTMS              int64               `json:"rtt_ms"`
+	DownlinkLoss       float64             `json:"downlink_loss,omitempty"`
+	DownlinkSamples    int                 `json:"downlink_samples,omitempty"`
+	RecoveredRatio     float64             `json:"recovered_ratio,omitempty"`
+	ResidualLoss       float64             `json:"residual_loss,omitempty"`
+	ResidualLossValid  bool                `json:"residual_loss_valid"`
+	UplinkLoss         float64             `json:"uplink_loss,omitempty"`
+	UplinkLossValid    bool                `json:"uplink_loss_valid"`
+	Redundancy         int                 `json:"fec_redundancy,omitempty"`
+	Delivered          uint64              `json:"delivered"`
+	Recovered          uint64              `json:"recovered"`
+	Paths              []PathStatSummary   `json:"paths,omitempty"`
+	Stream             *StreamStatsSummary `json:"stream,omitempty"`
+}
+
+// Summary returns a JSON-friendly snapshot of ClientStatus with millisecond timings.
+func (s ClientStatus) Summary() ClientStatusSummary {
+	out := ClientStatusSummary{
+		Ready:              s.Ready,
+		Draining:           s.Draining,
+		Transport:          s.Transport,
+		SessionID:          s.SessionID,
+		PQ:                 s.PQ,
+		StreamsAvailable:   s.StreamsAvailable,
+		DatagramsAvailable: s.DatagramsAvailable,
+		RTTMS:              s.RTT.Milliseconds(),
+		DownlinkLoss:       s.Link.InboundLoss,
+		DownlinkSamples:    s.Link.InboundSamples,
+		RecoveredRatio:     s.RecoveredRatio,
+		ResidualLoss:       s.ResidualLoss,
+		ResidualLossValid:  s.ResidualLossValid,
+		UplinkLoss:         s.UplinkLoss,
+		UplinkLossValid:    s.UplinkLossValid,
+		Redundancy:         s.Link.Redundancy,
+		Delivered:          s.Link.Delivered,
+		Recovered:          s.Link.Recovered,
+	}
+	if len(s.Link.Paths) > 0 {
+		out.Paths = make([]PathStatSummary, len(s.Link.Paths))
+		for i, p := range s.Link.Paths {
+			out.Paths[i] = PathStatSummary{
+				ID:       p.ID,
+				Active:   p.Active,
+				Dead:     p.Dead,
+				MinRTTMS: p.MinRTT.Milliseconds(),
+				Loss:     p.Loss,
+				Known:    p.Known,
+				Sent:     p.Sent,
+				Recv:     p.Recv,
+			}
+		}
+	}
+	if s.Stream != nil {
+		out.Stream = &StreamStatsSummary{
+			SRTTMS:     s.Stream.SRTT.Milliseconds(),
+			MinRTTMS:   s.Stream.MinRTT.Milliseconds(),
+			Bandwidth:  s.Stream.Bandwidth,
+			Cwnd:       s.Stream.Cwnd,
+			Inflight:   s.Stream.Inflight,
+			Streams:    s.Stream.Streams,
+			PacketLoss: s.Stream.PacketLoss,
+			Mode:       s.Stream.Mode,
+			Resume:     s.Stream.Resume,
+		}
+	}
+	return out
 }
 
 // ResidualLossFraction computes post-FEC residual loss from windowed raw loss L and

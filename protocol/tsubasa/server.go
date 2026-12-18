@@ -59,8 +59,8 @@ func NewServerEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 	if len(options.Address) == 0 {
 		return nil, E.New("tsubasa-server: missing address")
 	}
-	if options.Password == "" && len(options.Users) == 0 {
-		return nil, E.New("tsubasa-server: missing password or users")
+	if options.Password == "" && options.PSK == "" && len(options.Users) == 0 {
+		return nil, E.New("tsubasa-server: missing password, psk, or users")
 	}
 	if options.MTU == 0 {
 		options.MTU = tsubasa.DefaultMTU
@@ -86,13 +86,20 @@ func NewServerEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 	if err != nil {
 		return nil, err
 	}
-	if options.Password != "" {
-		cfg.PSK = tsubasa.DerivePSKCached(options.Password)
+	if options.Password != "" || options.PSK != "" {
+		cfg.PSK, err = resolvePSK(options.Password, options.PSK)
+		if err != nil {
+			return nil, E.Cause(err, "tsubasa-server")
+		}
 	}
 	cfg.Idle = time.Duration(options.IdleTimeout)
 	for _, user := range options.Users {
-		if user.Password == "" {
-			return nil, E.New("tsubasa-server: user ", user.Name, " missing password")
+		userPSK, pskErr := resolvePSK(user.Password, user.PSK)
+		if pskErr != nil {
+			return nil, E.Cause(pskErr, "tsubasa-server: user ", user.Name)
+		}
+		if userPSK == nil {
+			return nil, E.New("tsubasa-server: user ", user.Name, " missing password or psk")
 		}
 		allowed := make([]netip.Prefix, 0, len(user.Address))
 		for _, prefix := range user.Address {
@@ -100,7 +107,7 @@ func NewServerEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 		}
 		cfg.Peers = append(cfg.Peers, tsubasa.Peer{
 			Name:       user.Name,
-			PSK:        tsubasa.DerivePSKCached(user.Password),
+			PSK:        userPSK,
 			AllowedIPs: allowed,
 		})
 	}

@@ -13,10 +13,12 @@ title: Tsubasa Server
 
   "address": ["10.9.0.1/24"],
   "password": "secret-passphrase",
+  "psk": "",
   "users": [
     {
       "name": "alice",
       "password": "alice-password",
+      "psk": "",
       "address": ["10.9.0.10/32"]
     }
   ],
@@ -74,11 +76,15 @@ Server tunnel IP prefix list.
 
 ### password
 
-Shared server pre-shared passphrase (at least one of `password` or `users` is required).
+Shared server pre-shared passphrase (at least one of `password`, `psk`, or `users` is required). Mutually exclusive with `psk`.
+
+### psk
+
+Pre-derived 32-byte shared key encoded as base64 or 64-character hex (generated with `sing-box generate tsubasa-psk`). Mutually exclusive with `password`.
 
 ### users
 
-Per-user credentials and optional source prefix restrictions (`address`). Each entry specifies `name`, `password`, and `address`.
+Per-user credentials (`password` or `psk`, mutually exclusive) and optional source prefix restrictions (`address`). Each entry specifies `name`, `password` or `psk`, and `address`.
 
 ### transport
 

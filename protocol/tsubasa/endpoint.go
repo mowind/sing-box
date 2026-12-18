@@ -144,6 +144,19 @@ func buildBaseConfig(opts option.TsubasaEndpointOptions, logger log.ContextLogge
 	return cfg, streamsTCP, streamsUDP, nil
 }
 
+func resolvePSK(password, rawPSK string) ([]byte, error) {
+	if password != "" && rawPSK != "" {
+		return nil, E.New("password and psk are mutually exclusive")
+	}
+	if rawPSK != "" {
+		return tsubasa.ParsePSK(rawPSK)
+	}
+	if password != "" {
+		return tsubasa.DerivePSKCached(password), nil
+	}
+	return nil, nil
+}
+
 func (e *endpointBase) newConnection(ctx context.Context, user string, localAddresses []netip.Prefix, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
 	var metadata adapter.InboundContext
 	metadata.Inbound = e.Tag()

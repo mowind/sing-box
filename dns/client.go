@@ -25,6 +25,8 @@ import (
 	"github.com/miekg/dns"
 )
 
+const dnsPrefetchFraction = 10
+
 var (
 	ErrNoRawSupport           = E.New("no raw query support by current transport")
 	ErrNotCached              = E.New("not cached")
@@ -305,7 +307,7 @@ func (c *Client) beginExchange(ctx context.Context, transport adapter.DNSTranspo
 			}
 		}
 		for {
-			response, ttl, isStale := c.loadResponse(cacheKey)
+			response, ttl, isStale, shouldPrefetch := c.loadResponse(cacheKey)
 			if response != nil && (!isStale || !options.DisableOptimisticCache) {
 				operation.release()
 				if isStale {
@@ -314,6 +316,9 @@ func (c *Client) beginExchange(ctx context.Context, transport adapter.DNSTranspo
 				if responseChecker != nil && !responseChecker(response) {
 					logRejectedResponse(c.logger, ctx, response)
 					return nil, nil, exchangeDone, ErrResponseRejectedCached
+				}
+				if !isStale && shouldPrefetch && !options.DisableOptimisticCache {
+					c.backgroundRefreshDNS(transport, cacheKey, message.Copy(), options)
 				}
 				if isStale {
 					logOptimisticResponse(c.logger, ctx, response)
@@ -571,7 +576,7 @@ func (c *Client) lookupToExchange(ctx context.Context, transport adapter.DNSTran
 func (c *Client) questionCache(ctx context.Context, transport adapter.DNSTransport, message *dns.Msg, options adapter.DNSQueryOptions, responseChecker func(response *dns.Msg) bool) ([]netip.Addr, error) {
 	question := message.Question[0]
 	cacheKey := c.newCacheKey(transport, question, message, options)
-	response, _, isStale := c.loadResponse(cacheKey)
+	response, _, isStale, shouldPrefetch := c.loadResponse(cacheKey)
 	if response == nil {
 		return nil, ErrNotCached
 	}
@@ -585,6 +590,9 @@ func (c *Client) questionCache(ctx context.Context, transport adapter.DNSTranspo
 		logRejectedResponse(c.logger, ctx, response)
 		return nil, ErrResponseRejectedCached
 	}
+	if !isStale && shouldPrefetch && !options.DisableOptimisticCache {
+		c.backgroundRefreshDNS(transport, cacheKey, c.prepareExchangeMessage(message.Copy(), options), options)
+	}
 	if isStale {
 		logOptimisticResponse(c.logger, ctx, response)
 	}
@@ -594,64 +602,70 @@ func (c *Client) questionCache(ctx context.Context, transport adapter.DNSTranspo
 	return MessageToAddresses(response), nil
 }
 
-func (c *Client) loadResponse(key dnsCacheKey) (*dns.Msg, int, bool) {
+func (c *Client) loadResponse(key dnsCacheKey) (*dns.Msg, int, bool, bool) {
 	if c.dnsCache != nil {
 		return c.loadPersistentResponse(key)
 	}
 	if c.cache == nil {
-		return nil, 0, false
+		return nil, 0, false, false
 	}
 	if c.disableExpire {
 		response, loaded := c.cache.Get(key)
 		if !loaded {
-			return nil, 0, false
+			return nil, 0, false, false
 		}
-		return response.Copy(), 0, false
+		return response.Copy(), 0, false, false
 	}
 	response, expireAt, loaded := c.cache.GetWithLifetimeNoExpire(key)
 	if !loaded {
-		return nil, 0, false
+		return nil, 0, false, false
 	}
 	timeNow := time.Now()
 	if timeNow.After(expireAt) {
 		if c.optimisticTimeout > 0 && timeNow.Before(expireAt.Add(c.optimisticTimeout)) {
 			response = response.Copy()
 			normalizeTTL(response, 1)
-			return response, 0, true
+			return response, 0, true, false
 		}
 		c.cache.Remove(key)
-		return nil, 0, false
+		return nil, 0, false, false
 	}
-	nowTTL := max(int(expireAt.Sub(timeNow).Seconds()), 0)
+	originalTTL := computeTimeToLive(response)
+	remaining := expireAt.Sub(timeNow)
+	shouldPrefetch := originalTTL > 0 && remaining <= time.Duration(originalTTL)*time.Second/dnsPrefetchFraction
+	nowTTL := max(int(remaining.Seconds()), 0)
 	response = response.Copy()
 	normalizeTTL(response, uint32(nowTTL))
-	return response, nowTTL, false
+	return response, nowTTL, false, shouldPrefetch
 }
 
-func (c *Client) loadPersistentResponse(key dnsCacheKey) (*dns.Msg, int, bool) {
+func (c *Client) loadPersistentResponse(key dnsCacheKey) (*dns.Msg, int, bool, bool) {
 	rawMessage, expireAt, loaded := c.dnsCache.LoadDNSCache(key.persistentName(), key.Name, key.Qtype)
 	if !loaded {
-		return nil, 0, false
+		return nil, 0, false, false
 	}
 	response := new(dns.Msg)
 	err := response.Unpack(rawMessage)
 	if err != nil {
-		return nil, 0, false
+		return nil, 0, false, false
 	}
 	if c.disableExpire {
-		return response, 0, false
+		return response, 0, false, false
 	}
 	timeNow := time.Now()
 	if timeNow.After(expireAt) {
 		if c.optimisticTimeout > 0 && timeNow.Before(expireAt.Add(c.optimisticTimeout)) {
 			normalizeTTL(response, 1)
-			return response, 0, true
+			return response, 0, true, false
 		}
-		return nil, 0, false
+		return nil, 0, false, false
 	}
-	nowTTL := max(int(expireAt.Sub(timeNow).Seconds()), 0)
+	originalTTL := computeTimeToLive(response)
+	remaining := expireAt.Sub(timeNow)
+	shouldPrefetch := originalTTL > 0 && remaining <= time.Duration(originalTTL)*time.Second/dnsPrefetchFraction
+	nowTTL := max(int(remaining.Seconds()), 0)
 	normalizeTTL(response, uint32(nowTTL))
-	return response, nowTTL, false
+	return response, nowTTL, false, shouldPrefetch
 }
 
 func applyResponseOptions(question dns.Question, response *dns.Msg, options adapter.DNSQueryOptions) uint32 {
@@ -690,7 +704,11 @@ func (c *Client) backgroundRefreshDNS(transport adapter.DNSTransport, key dnsCac
 		if timeout == 0 {
 			timeout = c.timeout
 		}
-		ctx := adapter.ContextWithDNSTransportTag(c.ctx, transport.Tag())
+		baseCtx := c.ctx
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+		ctx := adapter.ContextWithDNSTransportTag(baseCtx, transport.Tag())
 		ctx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
 		response, err := c.exchangeToTransport(ctx, transport, message)

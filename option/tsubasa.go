@@ -55,7 +55,8 @@ type TsubasaClientEndpointOptions struct {
 	DialerOptions
 	ServerOptions
 	TsubasaEndpointOptions
-	Password string `json:"password"`
+	Password string `json:"password,omitempty"`
+	PSK      string `json:"psk,omitempty"`
 	Transport string `json:"transport,omitempty" enum:"udp,tcp,auto"`
 	OutboundTLSOptionsContainer
 	Address     badoption.Listable[netip.Prefix] `json:"address,omitempty"`
@@ -71,7 +72,8 @@ type TsubasaClientEndpointOptions struct {
 
 type TsubasaServerUser struct {
 	Name     string                           `json:"name,omitempty"`
-	Password string                           `json:"password"`
+	Password string                           `json:"password,omitempty"`
+	PSK      string                           `json:"psk,omitempty"`
 	Address  badoption.Listable[netip.Prefix] `json:"address,omitempty"`
 }
 
@@ -79,6 +81,7 @@ type TsubasaServerEndpointOptions struct {
 	ListenOptions
 	TsubasaEndpointOptions
 	Password  string                     `json:"password,omitempty"`
+	PSK       string                     `json:"psk,omitempty"`
 	Users     []TsubasaServerUser        `json:"users,omitempty"`
 	Transport badoption.Listable[string] `json:"transport,omitempty" enum:"udp,tcp"`
 	InboundTLSOptionsContainer

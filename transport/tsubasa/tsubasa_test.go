@@ -3,13 +3,16 @@ package tsubasa
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"math"
 	"math/rand"
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -40,6 +43,55 @@ func TestDerivePSKAndCache(t *testing.T) {
 	k3[0] ^= 0xff
 	if bytes.Equal(k3, DerivePSKCached("test-passphrase")) {
 		t.Fatal("cached PSK was mutated")
+	}
+}
+
+func TestParseAndPrimePSK(t *testing.T) {
+	raw := DerivePSK("prime-secret")
+	for _, encoded := range []string{
+		FormatPSK(raw),
+		base64.RawStdEncoding.EncodeToString(raw),
+		base64.URLEncoding.EncodeToString(raw),
+		base64.RawURLEncoding.EncodeToString(raw),
+		hex.EncodeToString(raw),
+	} {
+		parsed, err := ParsePSK(encoded)
+		if err != nil {
+			t.Fatalf("ParsePSK(%q) failed: %v", encoded, err)
+		}
+		if !bytes.Equal(parsed, raw) {
+			t.Fatalf("ParsePSK(%q) mismatch", encoded)
+		}
+	}
+	for _, bad := range []string{"", "not-valid", base64.StdEncoding.EncodeToString([]byte("short"))} {
+		if _, err := ParsePSK(bad); err == nil {
+			t.Fatalf("expected ParsePSK(%q) to fail", bad)
+		}
+	}
+
+	fakeKey := bytes.Repeat([]byte{0xAB}, PSKSize)
+	const pw = "primed-passphrase-unique"
+	if err := PrimePSK("", fakeKey); err == nil {
+		t.Fatal("expected error for empty password")
+	}
+	if err := PrimePSK(pw, []byte("short")); err == nil {
+		t.Fatal("expected error for short key")
+	}
+	if err := PrimePSKs(map[string][]byte{pw: fakeKey, "bad": []byte("short")}); err == nil {
+		t.Fatal("expected atomic failure in PrimePSKs")
+	}
+	derivedPSKCache.Lock()
+	_, exists := derivedPSKCache.keys[pw]
+	derivedPSKCache.Unlock()
+	if exists {
+		t.Fatal("PrimePSKs mutated cache despite validation error")
+	}
+	if err := PrimePSKs(map[string][]byte{pw: fakeKey}); err != nil {
+		t.Fatalf("PrimePSKs failed: %v", err)
+	}
+	got := DerivePSKCached(pw)
+	if !bytes.Equal(got, fakeKey) {
+		t.Fatal("DerivePSKCached did not return primed key")
 	}
 }
 
@@ -976,4 +1028,391 @@ func TestClientAutoRetryUDPOnRestartAndResume(t *testing.T) {
 	waitUntil(t, 5*time.Second, "Resume switch to udp", func() bool {
 		return cli.Ready() && cli.ActiveTransport() == "udp"
 	})
+}
+
+type echoStreamHandler struct {
+	noopServerHandler
+}
+
+func (echoStreamHandler) NewStreamConnection(_ context.Context, _ string, conn net.Conn, _ M.Socksaddr, _ M.Socksaddr) {
+	go func() {
+		defer conn.Close()
+		buf := make([]byte, 1024)
+		for {
+			n, err := conn.Read(buf)
+			if n > 0 {
+				if _, werr := conn.Write(buf[:n]); werr != nil {
+					return
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+}
+
+func newEchoUDPPair(t *testing.T) (*Server, *Client) {
+	t.Helper()
+	psk := DerivePSKCached("drain-test-secret")
+	cfg := Config{
+		PSK:       psk,
+		DisablePQ: true,
+		Streams:   true,
+		Logger:    logger.NOP(),
+	}
+	srv, err := NewServer(ServerOptions{
+		Context: context.Background(),
+		Logger:  logger.NOP(),
+		Config:  cfg,
+		Handler: echoStreamHandler{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	udpConn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = udpConn.Close() })
+	go func() {
+		_ = srv.ServePacketConn(context.Background(), udpConn)
+	}()
+
+	uAddr := udpConn.LocalAddr().(*net.UDPAddr)
+	addr := M.SocksaddrFrom(M.AddrFromIP(uAddr.IP), uint16(uAddr.Port))
+
+	cli, err := NewClient(ClientOptions{
+		Context:     context.Background(),
+		Logger:      logger.NOP(),
+		Dialer:      N.SystemDialer,
+		Server:      addr,
+		Transport:   "udp",
+		Config:      cfg,
+		Calibrate:   false,
+		DiscoverMTU: false,
+		Keepalive:   time.Second,
+		Handler:     noopClientHandler{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cli.Close() })
+	cli.Start()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := cli.WaitReady(ctx); err != nil {
+		t.Fatalf("WaitReady failed: %v", err)
+	}
+	return srv, cli
+}
+
+func TestClientDrainIdleImmediate(t *testing.T) {
+	_, cli := newEchoUDPPair(t)
+	cli.Drain()
+	if cli.Ready() {
+		t.Fatal("idle client should suspend immediately on Drain")
+	}
+	if cli.Status().Draining {
+		t.Fatal("idle client should not remain in draining state")
+	}
+}
+
+func TestClientDrainWaitsForStreamAndResumes(t *testing.T) {
+	_, cli := newEchoUDPPair(t)
+	cli.drainQuiet = 120 * time.Millisecond
+	cli.drainCheckInterval = 25 * time.Millisecond
+	cli.drainMaxLinger = 5 * time.Second
+
+	stream, err := cli.OpenStream("example.com:80")
+	if err != nil {
+		t.Fatalf("OpenStream failed: %v", err)
+	}
+
+	cli.Drain()
+	// Repeated Drain calls (as ReferenceManager does) must be idempotent.
+	cli.Drain()
+	if !cli.Ready() || !cli.Status().Draining {
+		t.Fatalf("expected ready=true, draining=true while stream open, got %+v", cli.Status())
+	}
+
+	// Verify stream continues working while draining.
+	if _, err := stream.Write([]byte("ping")); err != nil {
+		t.Fatalf("stream Write during drain failed: %v", err)
+	}
+	_ = stream.SetReadDeadline(time.Now().Add(2 * time.Second))
+	rx := make([]byte, 16)
+	n, err := stream.Read(rx)
+	if err != nil || string(rx[:n]) != "ping" {
+		t.Fatalf("stream Read during drain got (%q, %v)", string(rx[:n]), err)
+	}
+
+	// Resume cancels draining without interrupting the session.
+	cli.Resume()
+	if !cli.Ready() || cli.Status().Draining {
+		t.Fatalf("Resume should clear draining while keeping session ready, got %+v", cli.Status())
+	}
+
+	// Drain again, then close stream; client should suspend after drainQuiet.
+	cli.Drain()
+	if !cli.Status().Draining {
+		t.Fatal("expected draining=true")
+	}
+	_ = stream.Close()
+	waitUntil(t, 3*time.Second, "drained client suspend after stream close", func() bool {
+		st := cli.Status()
+		return !st.Ready && !st.Draining
+	})
+}
+
+func TestClientDrainMaxLinger(t *testing.T) {
+	_, cli := newEchoUDPPair(t)
+	cli.drainQuiet = 5 * time.Second
+	cli.drainCheckInterval = 25 * time.Millisecond
+	cli.drainMaxLinger = 120 * time.Millisecond
+
+	stream, err := cli.OpenStream("example.com:80")
+	if err != nil {
+		t.Fatalf("OpenStream failed: %v", err)
+	}
+	defer stream.Close()
+
+	cli.Drain()
+	waitUntil(t, 2*time.Second, "forced suspend at max linger", func() bool {
+		st := cli.Status()
+		return !st.Ready && !st.Draining
+	})
+}
+
+func TestAutoWireStateMachine(t *testing.T) {
+	now := time.Unix(1_000_000, 0)
+
+	// Idle link (no recent TX) must not trigger scrubbing even with long silence.
+	aw := newAutoWire(0.15, 4*time.Second, 3*time.Second)
+	if act := aw.step(now, 0, false, 10*time.Second, 10*time.Second, false); act != wireActNone {
+		t.Fatalf("idle link triggered action %v", act)
+	}
+
+	// Active TX with inbound silence triggers probe.
+	if act := aw.step(now, 0, false, 4*time.Second, time.Second, false); act != wireActStartProbe || aw.st != wireProbing {
+		t.Fatalf("expected wireActStartProbe, got act=%v state=%v", act, aw.st)
+	}
+	// UDP recovers before probe lands -> stop probe, back to UDP.
+	if act := aw.step(now.Add(time.Second), 0, false, 50*time.Millisecond, 50*time.Millisecond, false); act != wireActStopProbe || aw.st != wireUDP {
+		t.Fatalf("expected wireActStopProbe on recovery, got act=%v state=%v", act, aw.st)
+	}
+
+	// High loss triggers probe, and probeUp switches to fallback.
+	if act := aw.step(now.Add(2*time.Second), 0.20, true, 0, 0, false); act != wireActStartProbe {
+		t.Fatalf("expected wireActStartProbe on loss, got %v", act)
+	}
+	if act := aw.step(now.Add(3*time.Second), 0.20, true, 0, 0, true); act != wireActSwitchFallback || aw.st != wireFallback {
+		t.Fatalf("expected wireActSwitchFallback, got act=%v state=%v", act, aw.st)
+	}
+	// Subsequent steps in wireFallback do nothing.
+	if act := aw.step(now.Add(4*time.Second), 0.50, true, 10*time.Second, 0, false); act != wireActNone {
+		t.Fatalf("expected wireActNone in wireFallback, got %v", act)
+	}
+
+	// Probe timeout returns to UDP so future retries remain possible.
+	aw2 := newAutoWire(0.15, 4*time.Second, 3*time.Second)
+	if act := aw2.step(now, 0.25, true, 0, 0, false); act != wireActStartProbe {
+		t.Fatalf("expected wireActStartProbe, got %v", act)
+	}
+	if act := aw2.step(now.Add(3*time.Second), 0.25, true, 0, 0, false); act != wireActStopProbe || aw2.st != wireUDP {
+		t.Fatalf("expected wireActStopProbe on timeout, got act=%v state=%v", act, aw2.st)
+	}
+}
+
+type dropUDPDialer struct {
+	N.Dialer
+	drop *atomic.Bool
+}
+
+type dropUDPConn struct {
+	net.Conn
+	drop *atomic.Bool
+}
+
+func (c *dropUDPConn) Write(p []byte) (int, error) {
+	if c.drop.Load() {
+		return len(p), nil
+	}
+	return c.Conn.Write(p)
+}
+
+func (d dropUDPDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	conn, err := d.Dialer.DialContext(ctx, network, destination)
+	if err != nil {
+		return nil, err
+	}
+	if network == N.NetworkUDP {
+		return &dropUDPConn{Conn: conn, drop: d.drop}, nil
+	}
+	return conn, nil
+}
+
+func TestClientAutoRuntimeUDPDegradationAndRecovery(t *testing.T) {
+	psk := DerivePSKCached("autowire-runtime-secret")
+	cfg := Config{
+		PSK:       psk,
+		DisablePQ: true,
+		Streams:   true,
+		Failover:  10 * time.Second,
+		Logger:    logger.NOP(),
+	}
+	srv, err := NewServer(ServerOptions{
+		Context: context.Background(),
+		Logger:  logger.NOP(),
+		Config:  cfg,
+		Handler: noopServerHandler{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	tcpLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tcpLn.Close() })
+	go func() {
+		for {
+			c, aerr := tcpLn.Accept()
+			if aerr != nil {
+				return
+			}
+			go srv.ServeStreamConn(context.Background(), c)
+		}
+	}()
+
+	tcpAddr := tcpLn.Addr().(*net.TCPAddr)
+	addr := M.SocksaddrFrom(M.AddrFromIP(tcpAddr.IP), uint16(tcpAddr.Port))
+	udpConn, err := net.ListenPacket("udp", addr.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = udpConn.Close() })
+	go func() {
+		_ = srv.ServePacketConn(context.Background(), udpConn)
+	}()
+
+	var dropUDP atomic.Bool
+	cli, err := NewClient(ClientOptions{
+		Context:     context.Background(),
+		Logger:      logger.NOP(),
+		Dialer:      dropUDPDialer{Dialer: N.SystemDialer, drop: &dropUDP},
+		Server:      addr,
+		Transport:   "auto",
+		Config:      cfg,
+		Calibrate:   false,
+		DiscoverMTU: false,
+		Keepalive:   80 * time.Millisecond,
+		Handler:     noopClientHandler{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cli.autoUDPTimeout = 350 * time.Millisecond
+	cli.autoUDPProbeMin = 150 * time.Millisecond
+	cli.autoUDPProbeMax = 300 * time.Millisecond
+	cli.autoUDPRetryCooldown = 200 * time.Millisecond
+	cli.autoWireSilentTrigger = 250 * time.Millisecond
+	cli.autoWireProbeWait = time.Second
+	t.Cleanup(func() { _ = cli.Close() })
+	cli.Start()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := cli.WaitReady(ctx); err != nil {
+		t.Fatalf("WaitReady failed: %v", err)
+	}
+	if got := cli.ActiveTransport(); got != "udp" {
+		t.Fatalf("expected initial udp, got %q", got)
+	}
+
+	// Simulate silent UDP blackhole while keepalives keep TX fresh.
+	dropUDP.Store(true)
+	waitUntil(t, 5*time.Second, "runtime autoWire fallback to tcp-fallback", func() bool {
+		return cli.Ready() && cli.ActiveTransport() == "tcp-fallback"
+	})
+
+	// Restore UDP and verify background probe promotes back to udp.
+	dropUDP.Store(false)
+	waitUntil(t, 5*time.Second, "promotion back to udp", func() bool {
+		return cli.Ready() && cli.ActiveTransport() == "udp"
+	})
+}
+
+func TestProbeUDPAndTCP(t *testing.T) {
+	psk := DerivePSKCached("probe-secret")
+	badPSK := DerivePSKCached("wrong-probe-secret")
+
+	for _, obfs := range []bool{false, true} {
+		cfg := Config{
+			PSK:       psk,
+			DisablePQ: true,
+			Obfs:      obfs,
+			ObfsMode:  ObfsModeTLS,
+			Logger:    logger.NOP(),
+		}
+		srv, err := NewServer(ServerOptions{
+			Context: context.Background(),
+			Logger:  logger.NOP(),
+			Config:  cfg,
+			Handler: noopServerHandler{},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		tcpLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			for {
+				c, aerr := tcpLn.Accept()
+				if aerr != nil {
+					return
+				}
+				go srv.ServeStreamConn(context.Background(), c)
+			}
+		}()
+
+		tcpAddr := tcpLn.Addr().(*net.TCPAddr)
+		addr := M.SocksaddrFrom(M.AddrFromIP(tcpAddr.IP), uint16(tcpAddr.Port))
+		udpConn, err := net.ListenPacket("udp", addr.String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			_ = srv.ServePacketConn(context.Background(), udpConn)
+		}()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		if rtt, err := Probe(ctx, N.SystemDialer, addr, cfg, "udp", nil); err != nil || rtt < 0 {
+			t.Fatalf("UDP Probe (obfs=%v) failed: rtt=%v err=%v", obfs, rtt, err)
+		}
+		if rtt, err := Probe(ctx, N.SystemDialer, addr, cfg, "tcp", nil); err != nil || rtt < 0 {
+			t.Fatalf("TCP Probe (obfs=%v) failed: rtt=%v err=%v", obfs, rtt, err)
+		}
+		cancel()
+
+		badCfg := cfg
+		badCfg.PSK = badPSK
+		badCtx, badCancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+		if _, err := Probe(badCtx, N.SystemDialer, addr, badCfg, "udp", nil); err == nil {
+			t.Fatalf("expected UDP Probe with wrong PSK (obfs=%v) to fail", obfs)
+		}
+		badCancel()
+
+		_ = udpConn.Close()
+		_ = tcpLn.Close()
+		_ = srv.Close()
+	}
 }

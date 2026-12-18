@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"slices"
@@ -202,6 +203,7 @@ type Server struct {
 
 	streamMu    sync.Mutex
 	streamConns map[streamKey]*serverStreams
+	pathMem     map[pathKey]pathMemory
 
 	tcpMu      sync.Mutex
 	tcpConns   map[*StreamConn]struct{}
@@ -1032,28 +1034,43 @@ func (s *Server) newServerStreams(ctx context.Context, k streamKey, ss *serverSe
 	}
 	st := &serverStreams{}
 	st.cur.Store(ss)
+	peer, _ := ss.snapshot()
+	peerIP := peerIPOf(peer)
+	resume, level := s.recallPathLocked(k.key, peerIP, time.Now())
+	if linkLoss := ss.link.Loss(); linkLoss > 0 {
+		if resume == nil {
+			resume = &rstream.Resume{Seen: linkLoss}
+		} else if linkLoss > resume.Seen {
+			resume.Seen = linkLoss
+		}
+	}
 	st.conn = rstream.New(rstream.Config{
 		Client:      false,
 		Send:        func(p []byte) error { return s.sendStream(st, token, p) },
 		SendBatch:   func(pkts [][]byte) error { return s.sendStreamBatch(st, token, pkts) },
 		MaxPacket:   func() int { return st.cur.Load().link.MaxStreamPayload() },
 		InitialRTT:  ss.link.MinRTT(),
+		Resume:      resume,
 		IdleTimeout: streamIdle,
 		TailRepair:  !s.cfg.NoTailRepair,
 		Logf:        s.logf,
 	})
 	s.streamConns[k] = st
-	s.sessionWg.Add(1)
+	s.sessionWg.Add(2)
 	go func() {
 		defer s.sessionWg.Done()
 		s.acceptStreams(ctx, k, st)
+	}()
+	go func() {
+		defer s.sessionWg.Done()
+		s.watchPath(k.key, peerIP, level, st.conn)
 	}()
 	return st
 }
 
 func (s *Server) logf(format string, args ...any) {
 	if s.logger != nil {
-		s.logger.Debug(format, args)
+		s.logger.Debug(fmt.Sprintf(format, args...))
 	}
 }
 
