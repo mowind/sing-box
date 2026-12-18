@@ -184,3 +184,9 @@ Cache file path, `cache.db` will be used if empty.
 Identifier in cache file.
 
 If not empty, configuration specified data will use a separate store keyed by it.
+
+### Diagnostics & Ring Logs
+
+- `GET /diag`: Returns a redacted diagnostics JSON bundle containing runtime stats, proxy/endpoint live status & loss diagnostics (pass `?dump=true` to include `rstream.Dump()`, `?logs=N` for ring log lines, `?redact_ips=false` to keep public IPs). Credentials and public IPs are masked by default.
+- `GET /logs?after=N`: Returns incremental JSON ring-buffer logs (`lines`, `next`, `truncated`) with optional `level` and `limit` query parameters without holding open a streaming connection.
+- Unauthenticated loopback controllers (`secret` empty, loopback `external_controller`) enforce `Host` loopback checks against DNS rebinding and block cross-site/origin browser CSRF unless `access_control_allow_origin` is explicitly configured.

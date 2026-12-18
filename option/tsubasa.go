@@ -61,10 +61,11 @@ type TsubasaEndpointOptions struct {
 type TsubasaClientEndpointOptions struct {
 	DialerOptions
 	ServerOptions
+	Servers []ServerOptions `json:"servers,omitempty"`
 	TsubasaEndpointOptions
 	Password string `json:"password,omitempty"`
 	PSK      string `json:"psk,omitempty"`
-	Transport string `json:"transport,omitempty" enum:"udp,tcp,auto"`
+	Transport string `json:"transport,omitempty" enum:"udp,tcp,auto,faketcp,faketcp-auto"`
 	OutboundTLSOptionsContainer
 	Address     badoption.Listable[netip.Prefix] `json:"address,omitempty"`
 	Paths       int                              `json:"paths,omitempty"`
@@ -92,7 +93,7 @@ type TsubasaServerEndpointOptions struct {
 	Password  string                     `json:"password,omitempty"`
 	PSK       string                     `json:"psk,omitempty"`
 	Users     []TsubasaServerUser        `json:"users,omitempty"`
-	Transport badoption.Listable[string] `json:"transport,omitempty" enum:"udp,tcp"`
+	Transport badoption.Listable[string] `json:"transport,omitempty" enum:"udp,tcp,faketcp"`
 	InboundTLSOptionsContainer
 	Address     badoption.Listable[netip.Prefix] `json:"address"`
 	IdleTimeout badoption.Duration               `json:"idle_timeout,omitempty"`

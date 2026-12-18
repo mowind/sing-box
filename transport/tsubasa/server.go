@@ -209,8 +209,9 @@ type streamKey struct {
 }
 
 type serverUDPSink struct {
-	conn  net.PacketConn
-	batch *udpBatchWriter
+	conn    net.PacketConn
+	batch   *udpBatchWriter
+	fakeTCP bool
 }
 
 type Server struct {
@@ -562,9 +563,11 @@ func (s *Server) ServePacketConns(ctx context.Context, conns []net.PacketConn) e
 	s.mu.Unlock()
 	sinks := make([]*serverUDPSink, len(conns))
 	for i, c := range conns {
+		_, isFake := c.(fakeTCPMarker)
 		sinks[i] = &serverUDPSink{
-			conn:  c,
-			batch: newUDPBatchWriter(c),
+			conn:    c,
+			batch:   newUDPBatchWriter(c),
+			fakeTCP: isFake,
 		}
 	}
 	s.udpSink.Store(sinks[0])
@@ -736,7 +739,11 @@ func (s *Server) handleUDPPacket(ctx context.Context, sink *serverUDPSink, rxBuf
 			}
 			return
 		}
-		l, err := s.cfg.newLink(sess)
+		linkCfg := s.cfg
+		if sink != nil && sink.fakeTCP {
+			linkCfg.MaxWire = max(linkCfg.maxWire()-fakeTCPWireOverhead, 256)
+		}
+		l, err := linkCfg.newLink(sess)
 		if err != nil {
 			return
 		}

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -53,6 +54,7 @@ type ClientOptions struct {
 	Logger         logger.ContextLogger
 	Dialer         N.Dialer
 	Server         M.Socksaddr
+	Servers        []M.Socksaddr
 	TLSConfig      tls.Config
 	Transport      string // "udp" (default), "tcp", "auto"
 	Config         Config
@@ -69,6 +71,8 @@ type Client struct {
 	logger               logger.ContextLogger
 	dialer               N.Dialer
 	server               M.Socksaddr
+	servers              []M.Socksaddr
+	serverIdx            atomic.Int32
 	tlsConfig            tls.Config
 	transport            string
 	cfg                  Config
@@ -126,12 +130,16 @@ type Client struct {
 	haveCalib       bool
 	calWin          Window
 	calMaxWire      int
+	calFakeTCP      bool
 	udpSesDone      chan struct{}
 
 	// Active TCP/TLS session state
 	tcpMu   sync.Mutex
 	tcpLink *Link
 	tcpConn *StreamConn
+
+	hopsMu sync.Mutex
+	hops   map[int]HopStatus
 
 	// Reliable stream mux over UDP
 	streamMu   sync.Mutex
@@ -158,7 +166,7 @@ func NewClient(options ClientOptions) (*Client, error) {
 		tp = "udp"
 	}
 	switch tp {
-	case "udp", "tcp", "auto":
+	case "udp", "tcp", "auto", "faketcp", "faketcp-auto":
 	default:
 		return nil, E.New("tsubasa: invalid transport: ", tp)
 	}
@@ -169,12 +177,26 @@ func NewClient(options ClientOptions) (*Client, error) {
 		return nil, E.New("tsubasa: report_interval must not be negative")
 	}
 	ctx, cancel := context.WithCancel(options.Context)
+	servers := make([]M.Socksaddr, 0, len(options.Servers)+1)
+	for _, s := range options.Servers {
+		if s.IsValid() {
+			servers = append(servers, s)
+		}
+	}
+	if len(servers) == 0 && options.Server.IsValid() {
+		servers = append(servers, options.Server)
+	}
+	if len(servers) == 0 {
+		cancel()
+		return nil, E.New("tsubasa: missing server address")
+	}
 	c := &Client{
 		ctx:                  ctx,
 		cancel:               cancel,
 		logger:               options.Logger,
 		dialer:               options.Dialer,
-		server:               options.Server,
+		server:               servers[0],
+		servers:              servers,
 		tlsConfig:            options.TLSConfig,
 		transport:            tp,
 		cfg:                  options.Config,
@@ -213,6 +235,60 @@ func NewClient(options ClientOptions) (*Client, error) {
 	}
 	c.lastScore.Store(-1)
 	return c, nil
+}
+
+func (c *Client) currentServer() M.Socksaddr {
+	if len(c.servers) == 0 {
+		return c.server
+	}
+	idx := int(c.serverIdx.Load()) % len(c.servers)
+	if idx < 0 {
+		idx = 0
+	}
+	return c.servers[idx]
+}
+
+func (c *Client) advanceServer() M.Socksaddr {
+	if len(c.servers) <= 1 {
+		return c.currentServer()
+	}
+	next := int(c.serverIdx.Add(1)) % len(c.servers)
+	srv := c.servers[next]
+	if c.logger != nil {
+		c.logger.Info("tsubasa: failing over to server ", srv)
+	}
+	return srv
+}
+
+func (c *Client) clearHops() {
+	c.hopsMu.Lock()
+	c.hops = nil
+	c.hopsMu.Unlock()
+}
+
+func (c *Client) recordHopStatus(hs HopStatus) {
+	c.hopsMu.Lock()
+	if c.hops == nil {
+		c.hops = make(map[int]HopStatus)
+	}
+	c.hops[hs.Hop] = hs
+	c.hopsMu.Unlock()
+}
+
+func (c *Client) snapshotHops() []HopStatus {
+	c.hopsMu.Lock()
+	defer c.hopsMu.Unlock()
+	if len(c.hops) == 0 {
+		return nil
+	}
+	out := make([]HopStatus, 0, len(c.hops))
+	for _, hs := range c.hops {
+		out = append(out, hs)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Hop < out[j].Hop
+	})
+	return out
 }
 
 func (c *Client) Start() {
@@ -408,7 +484,7 @@ func (c *Client) StreamDump() string {
 }
 
 func (c *Client) RetryUDP() {
-	if c.transport == "auto" {
+	if c.transport == "auto" || c.transport == "faketcp-auto" {
 		c.RestartSession()
 	}
 }
@@ -431,7 +507,9 @@ func (c *Client) Status() ClientStatus {
 	st := ClientStatus{
 		Ready:     ready,
 		Draining:  draining,
+		Server:    c.currentServer().String(),
 		Transport: tp,
+		Hops:      c.snapshotHops(),
 	}
 
 	c.udpMu.Lock()
@@ -548,13 +626,23 @@ func (c *Client) closeCurrentTransport() {
 	}
 }
 
+type autoProbeResult struct {
+	sc         *StreamConn
+	conn       net.Conn
+	link       *Link
+	promoteUDP bool
+}
+
 func (c *Client) run() {
 	defer close(c.loopDone)
 	useTCP := c.transport == "tcp"
+	useFakeTCP := c.transport == "faketcp"
 	var tcpFallbackAt time.Time
+	var fakeFallbackAt time.Time
 	var promotedConn net.Conn
 	var promotedLink *Link
 	var fallbackSC *StreamConn
+	var fallbackFakeConn net.Conn
 	var fallbackLink *Link
 	defer func() {
 		if promotedConn != nil {
@@ -562,6 +650,9 @@ func (c *Client) run() {
 		}
 		if fallbackSC != nil {
 			_ = fallbackSC.Close()
+		}
+		if fallbackFakeConn != nil {
+			_ = fallbackFakeConn.Close()
 		}
 	}()
 	backoff := streamReconnectMin
@@ -583,9 +674,18 @@ func (c *Client) run() {
 				fallbackSC = nil
 				fallbackLink = nil
 			}
+			if fallbackFakeConn != nil {
+				_ = fallbackFakeConn.Close()
+				fallbackFakeConn = nil
+				fallbackLink = nil
+			}
 			if c.transport == "auto" {
 				useTCP = false
 				tcpFallbackAt = time.Time{}
+			}
+			if c.transport == "faketcp-auto" {
+				useFakeTCP = false
+				fakeFallbackAt = time.Time{}
 			}
 			backoff = streamReconnectMin
 			select {
@@ -606,9 +706,18 @@ func (c *Client) run() {
 				fallbackSC = nil
 				fallbackLink = nil
 			}
+			if fallbackFakeConn != nil {
+				_ = fallbackFakeConn.Close()
+				fallbackFakeConn = nil
+				fallbackLink = nil
+			}
 			if c.transport == "auto" {
 				useTCP = false
 				tcpFallbackAt = time.Time{}
+			}
+			if c.transport == "faketcp-auto" {
+				useFakeTCP = false
+				fakeFallbackAt = time.Time{}
 			}
 			backoff = streamReconnectMin
 		}
@@ -639,6 +748,13 @@ func (c *Client) run() {
 				useTCP = false
 				tcpFallbackAt = time.Time{}
 			}
+			if len(c.servers) > 1 {
+				c.advanceServer()
+				if c.transport == "auto" {
+					useTCP = false
+					tcpFallbackAt = time.Time{}
+				}
+			}
 			if established {
 				backoff = streamReconnectMin
 			}
@@ -656,43 +772,90 @@ func (c *Client) run() {
 		}
 
 		var established bool
-		var fbSC *StreamConn
-		var fbLink *Link
+		var fb *autoProbeResult
 		var err error
-		if promotedConn != nil && promotedLink != nil {
+		if useFakeTCP && fallbackFakeConn != nil && fallbackLink != nil {
+			conn0, l := fallbackFakeConn, fallbackLink
+			fallbackFakeConn, fallbackLink = nil, nil
+			established, fb, err = c.runDatagramSessionWith(conn0, l, true)
+		} else if !useFakeTCP && promotedConn != nil && promotedLink != nil {
 			conn0, l := promotedConn, promotedLink
 			promotedConn, promotedLink = nil, nil
-			established, fbSC, fbLink, err = c.runUDPSessionWith(conn0, l)
+			established, fb, err = c.runDatagramSessionWith(conn0, l, false)
 		} else {
 			var timeout time.Duration
-			if c.transport == "auto" {
+			if !useFakeTCP && (c.transport == "auto" || c.transport == "faketcp-auto") {
 				timeout = c.autoUDPTimeout
 			}
-			established, fbSC, fbLink, err = c.runUDPSession(timeout)
+			established, fb, err = c.runDatagramSession(timeout, useFakeTCP)
 		}
 		if c.ctx.Err() != nil {
-			if fbSC != nil {
-				_ = fbSC.Close()
+			if fb != nil {
+				if fb.sc != nil {
+					_ = fb.sc.Close()
+				}
+				if fb.conn != nil {
+					_ = fb.conn.Close()
+				}
 			}
 			return
 		}
-		if fbSC != nil && fbLink != nil {
+		if fb != nil && fb.promoteUDP && fb.conn != nil && fb.link != nil {
 			c.setReady(false, "", nil)
 			c.closeStreams()
-			fallbackSC = fbSC
-			fallbackLink = fbLink
+			promotedConn = fb.conn
+			promotedLink = fb.link
+			useFakeTCP = false
+			fakeFallbackAt = time.Time{}
+			backoff = streamReconnectMin
+			continue
+		}
+		if fb != nil && fb.sc != nil && fb.link != nil {
+			c.setReady(false, "", nil)
+			c.closeStreams()
+			fallbackSC = fb.sc
+			fallbackLink = fb.link
 			useTCP = true
 			tcpFallbackAt = time.Now()
 			backoff = streamReconnectMin
 			continue
 		}
-		if !established && c.transport == "auto" {
+		if fb != nil && fb.conn != nil && fb.link != nil {
+			c.setReady(false, "", nil)
+			c.closeStreams()
+			fallbackFakeConn = fb.conn
+			fallbackLink = fb.link
+			useFakeTCP = true
+			fakeFallbackAt = time.Now()
+			backoff = streamReconnectMin
+			continue
+		}
+		if !established && !useFakeTCP && c.transport == "auto" {
 			c.logger.Info("UDP handshake timed out or failed, falling back to TCP/TLS transport")
 			c.closeStreams()
 			useTCP = true
 			tcpFallbackAt = time.Now()
 			backoff = streamReconnectMin
 			continue
+		}
+		if !established && !useFakeTCP && c.transport == "faketcp-auto" {
+			c.logger.Info("UDP handshake timed out or failed, falling back to FakeTCP transport")
+			c.closeStreams()
+			useFakeTCP = true
+			fakeFallbackAt = time.Now()
+			backoff = streamReconnectMin
+			continue
+		}
+		if c.transport == "faketcp-auto" && useFakeTCP && (!established || (!fakeFallbackAt.IsZero() && time.Since(fakeFallbackAt) >= c.autoUDPRetryCooldown)) {
+			useFakeTCP = false
+			fakeFallbackAt = time.Time{}
+		}
+		if len(c.servers) > 1 {
+			c.advanceServer()
+			if c.transport == "faketcp-auto" {
+				useFakeTCP = false
+				fakeFallbackAt = time.Time{}
+			}
 		}
 		c.setReady(false, "", err)
 		if err != nil {
@@ -729,9 +892,20 @@ func (c *Client) unwrapUDP(pkt []byte) ([]byte, error) {
 }
 
 func (c *Client) dialUDPHandsake(ctx context.Context) (net.Conn, *Link, error) {
+	return c.dialDatagramHandshake(ctx, false)
+}
+
+func (c *Client) dialDatagramHandshake(ctx context.Context, fakeTCP bool) (net.Conn, *Link, error) {
 	dialCtx, cancel := context.WithTimeout(ctx, handshakeTimeout)
 	defer cancel()
-	conn, err := c.dialer.DialContext(dialCtx, N.NetworkUDP, c.server)
+	srv := c.currentServer()
+	var conn net.Conn
+	var err error
+	if fakeTCP {
+		conn, err = dialFakeTCP(dialCtx, c.dialer, srv, handshakeTimeout)
+	} else {
+		conn, err = c.dialer.DialContext(dialCtx, N.NetworkUDP, srv)
+	}
 	if err != nil {
 		return nil, nil, err
 	}
@@ -741,8 +915,10 @@ func (c *Client) dialUDPHandsake(ctx context.Context) (net.Conn, *Link, error) {
 		_ = conn.Close()
 		return nil, nil, ferr
 	}
-	if rcvBuf := setUDPSocketBuffers(conn); rcvBuf > 0 && rcvBuf < 1<<20 && c.logger != nil {
-		c.logger.Warn("tsubasa: UDP receive buffer capped at ", rcvBuf, " bytes; consider raising net.core.rmem_max or granting CAP_NET_ADMIN")
+	if !fakeTCP {
+		if rcvBuf := setUDPSocketBuffers(conn); rcvBuf > 0 && rcvBuf < 1<<20 && c.logger != nil {
+			c.logger.Warn("tsubasa: UDP receive buffer capped at ", rcvBuf, " bytes; consider raising net.core.rmem_max or granting CAP_NET_ADMIN")
+		}
 	}
 
 	type attempt struct {
@@ -815,7 +991,11 @@ func (c *Client) dialUDPHandsake(ctx context.Context) (net.Conn, *Link, error) {
 		wait *= 2
 	}
 	_ = conn.SetReadDeadline(time.Time{})
-	l, err := c.cfg.newLink(sess)
+	linkCfg := c.cfg
+	if fakeTCP {
+		linkCfg.MaxWire = max(linkCfg.maxWire()-fakeTCPWireOverhead, 256)
+	}
+	l, err := linkCfg.newLink(sess)
 	if err != nil {
 		return fail(err)
 	}
@@ -833,7 +1013,11 @@ func (c *Client) dialUDPHandsake(ctx context.Context) (net.Conn, *Link, error) {
 	}
 	_ = conn.SetReadDeadline(time.Time{})
 	c.udpHandshakeRTT.Store(int64(hsRTT))
-	c.logger.Info("tsubasa: UDP session ", l.ID(), " -> ", c.server, " up (rtt=", hsRTT.Round(time.Millisecond), ", pq=", l.sess.Upgraded(), " ", pqRTT.Round(time.Millisecond), ", streams=", l.Has(CapStream), ", datagrams=", l.Has(CapDatagram), ")")
+	wireName := "UDP"
+	if fakeTCP {
+		wireName = "FakeTCP"
+	}
+	c.logger.Info("tsubasa: ", wireName, " session ", l.ID(), " -> ", srv, " up (rtt=", hsRTT.Round(time.Millisecond), ", pq=", l.sess.Upgraded(), " ", pqRTT.Round(time.Millisecond), ", streams=", l.Has(CapStream), ", datagrams=", l.Has(CapDatagram), ")")
 	return conn, l, nil
 }
 
@@ -899,32 +1083,33 @@ func (c *Client) runUDPPQ(ctx context.Context, conn net.Conn, l *Link) error {
 	return nil
 }
 
-func (c *Client) runUDPSession(connectTimeout time.Duration) (bool, *StreamConn, *Link, error) {
+func (c *Client) runDatagramSession(connectTimeout time.Duration, fakeTCP bool) (bool, *autoProbeResult, error) {
 	dialCtx := c.ctx
 	var cancelDial context.CancelFunc
 	if connectTimeout > 0 {
 		dialCtx, cancelDial = context.WithTimeout(c.ctx, connectTimeout)
 	}
-	conn0, l, err := c.dialUDPHandsake(dialCtx)
+	conn0, l, err := c.dialDatagramHandshake(dialCtx, fakeTCP)
 	if cancelDial != nil {
 		cancelDial()
 	}
 	if err != nil {
-		return false, nil, nil, err
+		return false, nil, err
 	}
-	return c.runUDPSessionWith(conn0, l)
+	return c.runDatagramSessionWith(conn0, l, fakeTCP)
 }
 
-func (c *Client) runUDPSessionWith(conn0 net.Conn, l *Link) (bool, *StreamConn, *Link, error) {
+func (c *Client) runDatagramSessionWith(conn0 net.Conn, l *Link, fakeTCP bool) (bool, *autoProbeResult, error) {
 	c.resWin.Reset()
+	c.clearHops()
 	c.autoFecMin.Store(0)
 	if c.diag != nil {
 		c.diag.NewSession()
 		l.SetDiag(c.diag)
 	}
 	conns := []net.Conn{conn0}
-	if nPaths := c.cfg.paths(); nPaths > 1 {
-		target := c.server
+	if nPaths := c.cfg.paths(); !fakeTCP && nPaths > 1 {
+		target := c.currentServer()
 		if ua, ok := conn0.RemoteAddr().(*net.UDPAddr); ok {
 			target = M.SocksaddrFromNet(ua)
 		}
@@ -952,8 +1137,12 @@ func (c *Client) runUDPSessionWith(conn0 net.Conn, l *Link) (bool, *StreamConn, 
 
 	var cal *Calibrator
 	if c.calibrate {
+		calibMaxWire := c.cfg.maxWire()
+		if fakeTCP {
+			calibMaxWire = max(calibMaxWire-fakeTCPWireOverhead, 256)
+		}
 		cal = NewCalibrator(CalibSettings{
-			MaxWire:     c.cfg.maxWire(),
+			MaxWire:     calibMaxWire,
 			DiscoverMTU: c.discoverMTU,
 			Logger:      c.logger,
 		}, func(gen uint32, specs []ProbeSpec) error {
@@ -971,6 +1160,7 @@ func (c *Client) runUDPSessionWith(conn0 net.Conn, l *Link) (bool, *StreamConn, 
 			c.haveCalib = true
 			c.calWin = win
 			c.calMaxWire = maxWire
+			c.calFakeTCP = fakeTCP
 			c.udpMu.Unlock()
 			if err := c.udpWriteLink(conns, l, l.EncodeShapeCfg(win, maxWire)); err != nil {
 				c.logger.Debug("tsubasa: send shapecfg: ", err)
@@ -980,8 +1170,10 @@ func (c *Client) runUDPSessionWith(conn0 net.Conn, l *Link) (bool, *StreamConn, 
 	}
 
 	writers := make([]*udpBatchWriter, len(conns))
-	for i, pc := range conns {
-		writers[i] = newUDPBatchWriter(pc)
+	if !fakeTCP {
+		for i, pc := range conns {
+			writers[i] = newUDPBatchWriter(pc)
+		}
 	}
 
 	now := time.Now().UnixNano()
@@ -991,20 +1183,28 @@ func (c *Client) runUDPSessionWith(conn0 net.Conn, l *Link) (bool, *StreamConn, 
 	c.udpWriters = writers
 	c.udpReorder = rb
 	c.udpCalib = cal
-	haveCalib, calWin, calMaxWire := c.haveCalib, c.calWin, c.calMaxWire
+	haveCalib, calWin, calMaxWire, calFakeTCP := c.haveCalib, c.calWin, c.calMaxWire, c.calFakeTCP
 	c.udpMu.Unlock()
 	c.udpLastTX.Store(now)
 	c.udpLastRX.Store(now)
 
 	if haveCalib {
-		if err := l.SetWindow(calWin, calMaxWire); err != nil {
+		adjMaxWire := calibratedMaxWire(calMaxWire, calFakeTCP, fakeTCP)
+		if err := l.SetWindow(calWin, adjMaxWire); err != nil {
 			c.logger.Warn("tsubasa: replay calibrated window: ", err)
-		} else if err := c.udpWriteLink(conns, l, l.EncodeShapeCfg(calWin, calMaxWire)); err != nil {
+		} else if err := c.udpWriteLink(conns, l, l.EncodeShapeCfg(calWin, adjMaxWire)); err != nil {
 			c.logger.Debug("tsubasa: replay shapecfg: ", err)
 		}
 	}
 
-	c.setReady(true, "udp", nil)
+	transportName := "udp"
+	if fakeTCP {
+		transportName = "faketcp"
+		if c.transport == "faketcp-auto" {
+			transportName = "faketcp-fallback"
+		}
+	}
+	c.setReady(true, transportName, nil)
 	c.streamsAfterHandshake()
 
 	// Send an initial keepalive / FEC config so the server knows our presence.
@@ -1081,17 +1281,15 @@ func (c *Client) runUDPSessionWith(conn0 net.Conn, l *Link) (bool, *StreamConn, 
 	}
 
 	var fbMu sync.Mutex
-	var fbSC *StreamConn
-	var fbLink *Link
+	var fbRes *autoProbeResult
 
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		sc, link, err := c.keepaliveAndFailoverLoop(sesCtx, conns, l)
-		if sc != nil && link != nil {
+		res, err := c.keepaliveAndFailoverLoop(sesCtx, conns, l, fakeTCP)
+		if res != nil {
 			fbMu.Lock()
-			fbSC = sc
-			fbLink = link
+			fbRes = res
 			fbMu.Unlock()
 			select {
 			case errs <- nil:
@@ -1106,6 +1304,53 @@ func (c *Client) runUDPSessionWith(conn0 net.Conn, l *Link) (bool, *StreamConn, 
 			}
 		}
 	}()
+
+	if c.transport == "faketcp-auto" && fakeTCP && c.autoUDPProbeMin > 0 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			delay := c.autoUDPProbeMin
+			for {
+				t := time.NewTimer(delay)
+				select {
+				case <-t.C:
+				case <-sesCtx.Done():
+					t.Stop()
+					return
+				}
+				probeCtx, probeCancel := context.WithTimeout(sesCtx, c.autoUDPTimeout)
+				uConn, uLink, perr := c.dialDatagramHandshake(probeCtx, false)
+				probeCancel()
+				if perr != nil {
+					if sesCtx.Err() != nil {
+						return
+					}
+					delay = min(delay*2, max(c.autoUDPProbeMax, c.autoUDPProbeMin))
+					continue
+				}
+				if sesCtx.Err() != nil {
+					_ = uConn.Close()
+					return
+				}
+				fbMu.Lock()
+				if fbRes == nil {
+					fbRes = &autoProbeResult{conn: uConn, link: uLink, promoteUDP: true}
+					uConn = nil
+				}
+				fbMu.Unlock()
+				if uConn != nil {
+					_ = uConn.Close()
+					return
+				}
+				c.logger.Info("tsubasa: UDP recovered during FakeTCP fallback, switching back to UDP")
+				select {
+				case errs <- nil:
+				default:
+				}
+				return
+			}
+		}()
+	}
 
 	if c.reportInterval > 0 {
 		wg.Add(1)
@@ -1135,14 +1380,18 @@ func (c *Client) runUDPSessionWith(conn0 net.Conn, l *Link) (bool, *StreamConn, 
 	c.udpMu.Unlock()
 
 	fbMu.Lock()
-	outSC, outLink := fbSC, fbLink
+	outFB := fbRes
 	fbMu.Unlock()
-	if c.ctx.Err() != nil && outSC != nil {
-		_ = outSC.Close()
-		outSC = nil
-		outLink = nil
+	if c.ctx.Err() != nil && outFB != nil {
+		if outFB.sc != nil {
+			_ = outFB.sc.Close()
+		}
+		if outFB.conn != nil {
+			_ = outFB.conn.Close()
+		}
+		outFB = nil
 	}
-	return true, outSC, outLink, sessionErr
+	return true, outFB, sessionErr
 }
 
 func (c *Client) udpWrite(conn net.Conn, sealed []byte) (int, error) {
@@ -1241,6 +1490,8 @@ func (c *Client) handleUDPDatagram(rxBuf *[]byte, raw []byte, now time.Time, con
 		case EventFecCfg:
 			l.SetRedundancy(ev.Redundancy)
 			l.SetEgressLoss(ev.LossPPM)
+		case EventStatus:
+			c.recordHopStatus(ev.Status)
 		case EventNack:
 			for _, w := range l.AnswerNack(ev.Nacks) {
 				_ = c.udpWriteLink(conns, l, w)
@@ -1363,10 +1614,11 @@ func (c *Client) ackAndPathLoop(ctx context.Context, conns []net.Conn, l *Link) 
 	}
 }
 
-func (c *Client) keepaliveAndFailoverLoop(ctx context.Context, conns []net.Conn, l *Link) (*StreamConn, *Link, error) {
+func (c *Client) keepaliveAndFailoverLoop(ctx context.Context, conns []net.Conn, l *Link, fakeTCP bool) (*autoProbeResult, error) {
 	checkEvery := min(c.keepalive, time.Second)
 	var aw *autoWire
-	if c.transport == "auto" {
+	isFakeAuto := c.transport == "faketcp-auto"
+	if !fakeTCP && (c.transport == "auto" || isFakeAuto) {
 		aw = newAutoWire(c.autoWireLossTrigger, c.autoWireSilentTrigger, c.autoWireProbeWait)
 		if c.autoWireSilentTrigger > 0 {
 			checkEvery = min(checkEvery, max(c.autoWireSilentTrigger/2, 25*time.Millisecond))
@@ -1384,14 +1636,17 @@ func (c *Client) keepaliveAndFailoverLoop(ctx context.Context, conns []net.Conn,
 	var probeMu sync.Mutex
 	var probeCancel context.CancelFunc
 	var probeSC *StreamConn
+	var probeConn net.Conn
 	var probeLink *Link
 	var probeWg sync.WaitGroup
 	stopProbe := func() {
 		probeMu.Lock()
 		cancel := probeCancel
 		sc := probeSC
+		pc := probeConn
 		probeCancel = nil
 		probeSC = nil
+		probeConn = nil
 		probeLink = nil
 		probeMu.Unlock()
 		if cancel != nil {
@@ -1400,6 +1655,9 @@ func (c *Client) keepaliveAndFailoverLoop(ctx context.Context, conns []net.Conn,
 		if sc != nil {
 			_ = sc.Close()
 		}
+		if pc != nil {
+			_ = pc.Close()
+		}
 		probeWg.Wait()
 	}
 	defer stopProbe()
@@ -1407,7 +1665,7 @@ func (c *Client) keepaliveAndFailoverLoop(ctx context.Context, conns []net.Conn,
 	for {
 		select {
 		case <-ctx.Done():
-			return nil, nil, nil
+			return nil, nil
 		case now := <-t.C:
 			lastTX := time.Unix(0, c.udpLastTX.Load())
 			lastRX := time.Unix(0, c.udpLastRX.Load())
@@ -1427,7 +1685,7 @@ func (c *Client) keepaliveAndFailoverLoop(ctx context.Context, conns []net.Conn,
 					effLoss, effLossValid = c.resWin.Evaluate(now, l.nDelivered.Load(), l.nRecovered.Load(), loss, symbols > 0)
 				}
 				probeMu.Lock()
-				probeUp := probeSC != nil
+				probeUp := probeSC != nil || probeConn != nil
 				probeMu.Unlock()
 				switch aw.step(now, effLoss, effLossValid, now.Sub(lastRX), now.Sub(lastTX), probeUp) {
 				case wireActStartProbe:
@@ -1440,6 +1698,23 @@ func (c *Client) keepaliveAndFailoverLoop(ctx context.Context, conns []net.Conn,
 					go func(pctx context.Context, pcancel context.CancelFunc) {
 						defer probeWg.Done()
 						defer pcancel()
+						if isFakeAuto {
+							fc, link, err := c.dialDatagramHandshake(pctx, true)
+							if err != nil {
+								return
+							}
+							probeMu.Lock()
+							if pctx.Err() == nil && probeCancel != nil && probeConn == nil {
+								probeConn = fc
+								probeLink = link
+								fc = nil
+							}
+							probeMu.Unlock()
+							if fc != nil {
+								_ = fc.Close()
+							}
+							return
+						}
 						sc, link, err := c.dialTCPHandshake(pctx)
 						if err != nil {
 							return
@@ -1457,9 +1732,10 @@ func (c *Client) keepaliveAndFailoverLoop(ctx context.Context, conns []net.Conn,
 					}(probeCtx, cancel)
 				case wireActSwitchFallback:
 					probeMu.Lock()
-					sc, link := probeSC, probeLink
+					sc, pc, link := probeSC, probeConn, probeLink
 					cancel := probeCancel
 					probeSC = nil
+					probeConn = nil
 					probeLink = nil
 					probeCancel = nil
 					probeMu.Unlock()
@@ -1471,14 +1747,20 @@ func (c *Client) keepaliveAndFailoverLoop(ctx context.Context, conns []net.Conn,
 						if c.logger != nil {
 							c.logger.Info("tsubasa: UDP degraded in auto mode, switching to TCP/TLS fallback")
 						}
-						return sc, link, nil
+						return &autoProbeResult{sc: sc, link: link}, nil
+					}
+					if pc != nil && link != nil {
+						if c.logger != nil {
+							c.logger.Info("tsubasa: UDP degraded in faketcp-auto mode, switching to FakeTCP fallback")
+						}
+						return &autoProbeResult{conn: pc, link: link}, nil
 					}
 				case wireActStopProbe:
 					stopProbe()
 				}
 			}
 			if (aw == nil || aw.st != wireProbing) && lastTX.After(lastRX) && now.Sub(lastRX) >= failover && now.Sub(lastTX) < failover {
-				return nil, nil, errors.New("tsubasa: inbound silence timeout, reconnecting")
+				return nil, errors.New("tsubasa: inbound silence timeout, reconnecting")
 			}
 		}
 	}
@@ -1503,7 +1785,8 @@ func (c *Client) statusReportLoop(ctx context.Context) {
 func (c *Client) dialTCPHandshake(ctx context.Context) (*StreamConn, *Link, error) {
 	dialCtx, cancelDial := context.WithTimeout(ctx, streamHandshakeTimeout)
 	defer cancelDial()
-	rawConn, err := c.dialer.DialContext(dialCtx, N.NetworkTCP, c.server)
+	srv := c.currentServer()
+	rawConn, err := c.dialer.DialContext(dialCtx, N.NetworkTCP, srv)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1610,6 +1893,7 @@ func (c *Client) runTCPSessionWith(sc *StreamConn, l *Link) (bool, net.Conn, *Li
 		}
 	}
 
+	c.clearHops()
 	c.tcpMu.Lock()
 	c.tcpConn = sc
 	c.tcpLink = l
@@ -1619,7 +1903,7 @@ func (c *Client) runTCPSessionWith(sc *StreamConn, l *Link) (bool, net.Conn, *Li
 		transportName = "tcp-fallback"
 	}
 	c.setReady(true, transportName, nil)
-	c.logger.Info("tsubasa: TCP/TLS session ", l.ID(), " -> ", c.server, " up (transport=", transportName, ", pq=", l.sess.Upgraded(), ")")
+	c.logger.Info("tsubasa: TCP/TLS session ", l.ID(), " -> ", c.currentServer(), " up (transport=", transportName, ", pq=", l.sess.Upgraded(), ")")
 
 	sesCtx, sesCancel := context.WithCancel(c.ctx)
 	stopCancel := context.AfterFunc(sesCtx, func() { _ = sc.Close() })
@@ -1708,8 +1992,11 @@ func (c *Client) runTCPSessionWith(sc *StreamConn, l *Link) (bool, net.Conn, *Li
 		pulse.heard(evs)
 		var pkts [][]byte
 		for _, ev := range evs {
-			if ev.Type == EventData {
+			switch ev.Type {
+			case EventData:
 				pkts = append(pkts, ev.Data)
+			case EventStatus:
+				c.recordHopStatus(ev.Status)
 			}
 		}
 		if len(pkts) > 0 {
@@ -1940,7 +2227,7 @@ func (c *Client) streamConn() *rstream.Conn {
 	c.streams = conn
 	c.streamTk = token
 	c.streamRef.Store(&clientStreamRef{conn: conn, token: token})
-	traceStream(c.logger, "client "+c.server.String(), conn)
+	traceStream(c.logger, "client "+c.currentServer().String(), conn)
 	return conn
 }
 

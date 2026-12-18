@@ -47,6 +47,11 @@ type ClientEndpoint struct {
 	deviceOptions  *device.Options
 	device         device.Device
 	localAddresses []netip.Prefix
+	servers        []M.Socksaddr
+	outboundDialer N.Dialer
+	hasDetour      bool
+	tunName        string
+	wireLoopWarn   atomic.Value
 	streamsTCP     bool
 	streamsUDP     bool
 	onDemand       bool
@@ -62,8 +67,36 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 		return nil, E.New("tsubasa-client: missing password or psk")
 	}
 	serverAddr := options.ServerOptions.Build()
-	if !serverAddr.IsValid() {
-		return nil, E.New("tsubasa-client: invalid server address")
+	var servers []M.Socksaddr
+	seenServers := make(map[string]struct{})
+	addServer := func(addr M.Socksaddr) {
+		key := addr.String()
+		if _, exists := seenServers[key]; exists {
+			return
+		}
+		seenServers[key] = struct{}{}
+		servers = append(servers, addr)
+	}
+	if options.ServerOptions.Server != "" || options.ServerOptions.ServerPort != 0 {
+		if !serverAddr.IsValid() {
+			return nil, E.New("tsubasa-client: invalid server address")
+		}
+		addServer(serverAddr)
+	}
+	for i, sOpt := range options.Servers {
+		addr := sOpt.Build()
+		if !addr.IsValid() {
+			return nil, E.New("tsubasa-client: invalid servers[", i, "] address")
+		}
+		addServer(addr)
+	}
+	if len(servers) == 0 {
+		return nil, E.New("tsubasa-client: missing server address")
+	}
+	primaryServer := servers[0]
+	tlsServerName := options.Server
+	if tlsServerName == "" && primaryServer.IsDomain() {
+		tlsServerName = primaryServer.Fqdn
 	}
 	if options.MTU == 0 {
 		options.MTU = tsubasa.DefaultMTU
@@ -72,9 +105,12 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 	if len(localAddresses) == 0 {
 		localAddresses = []netip.Prefix{netip.MustParsePrefix("10.9.0.2/24")}
 	}
+	if err := validateTunnelPrefixes("tsubasa-client", localAddresses); err != nil {
+		return nil, err
+	}
 	transportMode := options.Transport
 	switch transportMode {
-	case "", "udp", "tcp", "auto":
+	case "", "udp", "tcp", "auto", "faketcp", "faketcp-auto":
 		if transportMode == "" {
 			transportMode = "udp"
 		}
@@ -90,14 +126,16 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 	cfg.Paths = options.Paths
 	cfg.Failover = time.Duration(options.Failover)
 	cfg.Autotune = time.Duration(options.Autotune)
-	if transportMode != "tcp" && !cfg.Obfs && !isLoopbackServer(serverAddr) {
+	remoteIsDomain := options.ServerIsDomain() || slices.ContainsFunc(servers, func(s M.Socksaddr) bool { return s.IsDomain() })
+	allLoopback := slices.ContainsFunc(servers, func(s M.Socksaddr) bool { return !isLoopbackServer(s) }) == false
+	if transportMode != "tcp" && !cfg.Obfs && !allLoopback {
 		logger.Warn("tsubasa-client: obfs is disabled for non-loopback UDP transport")
 	}
 
 	outboundDialer, err := dialer.NewWithOptions(dialer.Options{
 		Context:          ctx,
 		Options:          options.DialerOptions,
-		RemoteIsDomain:   options.ServerIsDomain(),
+		RemoteIsDomain:   remoteIsDomain,
 		ResolverOnDetour: true,
 		NewDialer:        true,
 	})
@@ -110,7 +148,7 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 		tlsConfig, err = tls.NewClientWithOptions(tls.ClientOptions{
 			Context:       ctx,
 			Logger:        logger,
-			ServerAddress: options.Server,
+			ServerAddress: tlsServerName,
 			Options:       *options.TLS,
 		})
 		if err != nil {
@@ -138,6 +176,10 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 		ctx:            ctx,
 		dnsRouter:      service.FromContext[adapter.DNSRouter](ctx),
 		localAddresses: localAddresses,
+		servers:        servers,
+		outboundDialer: outboundDialer,
+		hasDetour:      options.Detour != "",
+		tunName:        options.Name,
 		streamsTCP:     streamsTCP,
 		streamsUDP:     streamsUDP,
 		onDemand:       options.OnDemand,
@@ -147,7 +189,8 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 		Context:        ctx,
 		Logger:         logger,
 		Dialer:         outboundDialer,
-		Server:         serverAddr,
+		Server:         primaryServer,
+		Servers:        servers,
 		TLSConfig:      tlsConfig,
 		Transport:      transportMode,
 		Config:         cfg,
@@ -186,6 +229,27 @@ func (c *ClientEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) e
 			c.client.Suspend()
 		}
 		c.client.Start()
+	case adapter.StartStateStarted:
+		if !c.hasDetour {
+			prefixes := append([]netip.Prefix(nil), c.localAddresses...)
+			if v4, v6 := c.device.PortAddresses(); v4.IsValid() || v6.IsValid() {
+				if v4.IsValid() {
+					prefixes = append(prefixes, netip.PrefixFrom(v4, 32))
+				}
+				if v6.IsValid() {
+					prefixes = append(prefixes, netip.PrefixFrom(v6, 128))
+				}
+			}
+			var warnMsg string
+			for _, srv := range c.servers {
+				if werr := checkWireOutside(c.ctx, c.outboundDialer, srv, prefixes, c.tunName); werr != nil {
+					c.logger.Warn("tsubasa-client: ", werr)
+					warnMsg = werr.Error()
+					break
+				}
+			}
+			c.wireLoopWarn.Store(warnMsg)
+		}
 	}
 	return nil
 }
@@ -315,6 +379,9 @@ func (c *ClientEndpoint) ProxyDiag(includeDump bool) any {
 	if score, verdict, ok := c.client.ScoreSummary(); ok {
 		out["score"] = score
 		out["verdict"] = verdict
+	}
+	if warn, _ := c.wireLoopWarn.Load().(string); warn != "" {
+		out["wire_loop_warning"] = warn
 	}
 	if includeDump {
 		if dump := c.client.StreamDump(); dump != "" {

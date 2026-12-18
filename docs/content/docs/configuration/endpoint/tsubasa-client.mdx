@@ -11,6 +11,7 @@ title: Tsubasa Client
 
   "server": "127.0.0.1",
   "server_port": 8443,
+  "servers": [],
   "password": "secret-passphrase",
   "psk": "",
   "transport": "udp",
@@ -79,9 +80,13 @@ Server address.
 
 ### server_port
 
-==Required==
+==Required== (unless `servers` is set)
 
 Server port.
+
+### servers
+
+Optional list of server objects (`server` + `server_port`) for automatic round-robin failover within a single client endpoint. When `server`/`server_port` is also provided, it is tried first before falling back through `servers`.
 
 ### password
 
@@ -95,7 +100,9 @@ Pre-derived 32-byte pre-shared key encoded as base64 or 64-character hex. Useful
 
 ### transport
 
-Transport mode: `udp` (default), `tcp` (TCP/TLS fallback stream), or `auto` (attempts UDP first, falls back to TCP/TLS after handshake timeout). When `auto` is active over UDP, sustained post-FEC loss or inbound silence while sending also triggers a background TCP/TLS probe and falls back automatically. When `auto` is in TCP/TLS fallback, it automatically retries UDP on network interface changes, session resume, TCP disconnects, and periodic background probes, promoting back to UDP once a UDP handshake succeeds.
+Transport mode: `udp` (default), `tcp` (TCP/TLS fallback stream), `auto` (attempts UDP first, falls back to TCP/TLS after handshake timeout or sustained degradation), `faketcp` (Linux raw-socket IPv4 FakeTCP wire carrying datagrams without TCP-over-TCP meltdowns; requires `CAP_NET_RAW` + `CAP_NET_ADMIN`), or `faketcp-auto` (starts on UDP and falls back to FakeTCP automatically, probing back to UDP periodically).
+
+When `auto` is active over UDP, sustained post-FEC loss or inbound silence while sending also triggers a background TCP/TLS probe and falls back automatically. In `auto` or `faketcp-auto` fallback, UDP is automatically retried on network interface changes, session resume, disconnects, and periodic background probes, promoting back to UDP once a UDP handshake succeeds.
 
 ### tls
 

@@ -48,7 +48,8 @@ func (l *Link) Stats() LinkStats {
 type ClientStatus struct {
 	Ready              bool
 	Draining           bool
-	Transport          string // "", "udp", "tcp", "tcp-fallback"
+	Server             string
+	Transport          string // "", "udp", "tcp", "tcp-fallback", "faketcp", "faketcp-fallback"
 	SessionID          uint32
 	PQ                 bool
 	StreamsAvailable   bool
@@ -61,6 +62,7 @@ type ClientStatus struct {
 	RecoveredRatio     float64
 	UplinkLoss         float64
 	UplinkLossValid    bool
+	Hops               []HopStatus
 }
 
 // Format returns a single-line human-readable summary of ClientStatus for logs.
@@ -96,8 +98,14 @@ func (s ClientStatus) Format() string {
 	if s.Draining {
 		b.WriteString(" draining=true")
 	}
+	if s.Server != "" {
+		fmt.Fprintf(&b, " server=%s", s.Server)
+	}
 	if s.Link.Redundancy > 0 {
 		fmt.Fprintf(&b, " fec_r=%d", s.Link.Redundancy)
+	}
+	if len(s.Hops) > 0 {
+		fmt.Fprintf(&b, " hops=%d", len(s.Hops))
 	}
 	if len(s.Link.Paths) > 1 {
 		b.WriteString(" paths=[")
@@ -149,9 +157,19 @@ type StreamStatsSummary struct {
 	Resume     string  `json:"resume,omitempty"`
 }
 
+type HopStatusSummary struct {
+	Hop      int     `json:"hop"`
+	MinRTTMS int64   `json:"min_rtt_ms"`
+	Loss     float64 `json:"loss,omitempty"`
+	BtlBw    float64 `json:"btlbw,omitempty"`
+	WinLo    int     `json:"win_lo,omitempty"`
+	WinHi    int     `json:"win_hi,omitempty"`
+}
+
 type ClientStatusSummary struct {
 	Ready              bool                `json:"ready"`
 	Draining           bool                `json:"draining,omitempty"`
+	Server             string              `json:"server,omitempty"`
 	Transport          string              `json:"transport,omitempty"`
 	SessionID          uint32              `json:"session_id,omitempty"`
 	PQ                 bool                `json:"pq"`
@@ -169,6 +187,7 @@ type ClientStatusSummary struct {
 	Delivered          uint64              `json:"delivered"`
 	Recovered          uint64              `json:"recovered"`
 	Paths              []PathStatSummary   `json:"paths,omitempty"`
+	Hops               []HopStatusSummary  `json:"hops,omitempty"`
 	Stream             *StreamStatsSummary `json:"stream,omitempty"`
 }
 
@@ -177,6 +196,7 @@ func (s ClientStatus) Summary() ClientStatusSummary {
 	out := ClientStatusSummary{
 		Ready:              s.Ready,
 		Draining:           s.Draining,
+		Server:             s.Server,
 		Transport:          s.Transport,
 		SessionID:          s.SessionID,
 		PQ:                 s.PQ,
@@ -206,6 +226,19 @@ func (s ClientStatus) Summary() ClientStatusSummary {
 				Known:    p.Known,
 				Sent:     p.Sent,
 				Recv:     p.Recv,
+			}
+		}
+	}
+	if len(s.Hops) > 0 {
+		out.Hops = make([]HopStatusSummary, len(s.Hops))
+		for i, h := range s.Hops {
+			out.Hops[i] = HopStatusSummary{
+				Hop:      h.Hop,
+				MinRTTMS: h.MinRTT.Milliseconds(),
+				Loss:     h.Loss,
+				BtlBw:    h.BtlBw,
+				WinLo:    h.Win.Lo,
+				WinHi:    h.Win.Hi,
 			}
 		}
 	}

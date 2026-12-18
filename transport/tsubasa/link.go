@@ -739,6 +739,45 @@ func (l *Link) EncodeFecCfg(redundancy, lossPPM int) []byte {
 	return l.seal(BuildFecCfgFrame(u16Clamp(redundancy), lossPPMToQ16(lossPPM), flags, 0))
 }
 
+func (l *Link) SegmentStatus() HopStatus {
+	return HopStatus{
+		Hop:    0,
+		MinRTT: l.MinRTT(),
+		Loss:   l.Loss(),
+		BtlBw:  l.BtlBw(),
+		Win:    l.Params().Win,
+	}
+}
+
+func (l *Link) EncodeStatus(hs HopStatus) []byte {
+	ms := hs.MinRTT.Milliseconds()
+	if ms < 0 {
+		ms = 0
+	} else if ms > 0xFFFF {
+		ms = 0xFFFF
+	}
+	lossQ := int64(hs.Loss*65535 + 0.5)
+	if lossQ < 0 {
+		lossQ = 0
+	} else if lossQ > 0xFFFF {
+		lossQ = 0xFFFF
+	}
+	kbps := int64(hs.BtlBw*8/1000 + 0.5)
+	if kbps < 0 {
+		kbps = 0
+	} else if kbps > 0xFFFFFFFF {
+		kbps = 0xFFFFFFFF
+	}
+	hop := hs.Hop
+	if hop < 0 {
+		hop = 0
+	} else if hop > 0xFF {
+		hop = 0xFF
+	}
+	return l.seal(BuildStatusFrame(uint8(hop), uint16(ms), uint16(lossQ),
+		uint32(kbps), u16Clamp(hs.Win.Lo), u16Clamp(hs.Win.Hi), 0))
+}
+
 func u16Clamp(n int) uint16 {
 	if n <= 0 {
 		return 0

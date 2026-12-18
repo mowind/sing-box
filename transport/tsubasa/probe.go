@@ -13,10 +13,10 @@ import (
 
 const defaultProbeTimeout = 5 * time.Second
 
-// Probe measures the handshake round-trip time to a Tsubasa server over "udp" or "tcp".
+// Probe measures the handshake round-trip time to a Tsubasa server over "udp", "tcp", or "faketcp".
 func Probe(ctx context.Context, dialer N.Dialer, server M.Socksaddr, cfg Config, transport string, tlsConfig tls.Config) (time.Duration, error) {
 	switch transport {
-	case "", "udp", "tcp":
+	case "", "udp", "tcp", "faketcp":
 	default:
 		return 0, fmt.Errorf("tsubasa: unsupported probe transport %q", transport)
 	}
@@ -36,11 +36,16 @@ func Probe(ctx context.Context, dialer N.Dialer, server M.Socksaddr, cfg Config,
 	if err != nil {
 		return 0, err
 	}
-	network := N.NetworkUDP
-	if transport == "tcp" {
-		network = N.NetworkTCP
+	var raw net.Conn
+	if transport == "faketcp" {
+		raw, err = dialFakeTCP(ctx, dialer, server, defaultProbeTimeout)
+	} else {
+		network := N.NetworkUDP
+		if transport == "tcp" {
+			network = N.NetworkTCP
+		}
+		raw, err = dialer.DialContext(ctx, network, server)
 	}
-	raw, err := dialer.DialContext(ctx, network, server)
 	if err != nil {
 		return 0, err
 	}
@@ -107,24 +112,31 @@ func Probe(ctx context.Context, dialer N.Dialer, server M.Socksaddr, cfg Config,
 
 // Probe measures handshake RTT to the configured server using the client's transport settings.
 func (c *Client) Probe(ctx context.Context) (time.Duration, error) {
+	srv := c.currentServer()
 	switch c.transport {
 	case "tcp":
-		return Probe(ctx, c.dialer, c.server, c.cfg, "tcp", c.tlsConfig)
-	case "auto":
+		return Probe(ctx, c.dialer, srv, c.cfg, "tcp", c.tlsConfig)
+	case "faketcp":
+		return Probe(ctx, c.dialer, srv, c.cfg, "faketcp", nil)
+	case "auto", "faketcp-auto":
 		udpCtx := ctx
 		var cancel context.CancelFunc
 		if c.autoUDPTimeout > 0 {
 			udpCtx, cancel = context.WithTimeout(ctx, c.autoUDPTimeout)
 		}
-		rtt, err := Probe(udpCtx, c.dialer, c.server, c.cfg, "udp", nil)
+		rtt, err := Probe(udpCtx, c.dialer, srv, c.cfg, "udp", nil)
 		if cancel != nil {
 			cancel()
 		}
 		if err == nil || ctx.Err() != nil {
 			return rtt, err
 		}
-		return Probe(ctx, c.dialer, c.server, c.cfg, "tcp", c.tlsConfig)
+		fallbackTP := "tcp"
+		if c.transport == "faketcp-auto" {
+			fallbackTP = "faketcp"
+		}
+		return Probe(ctx, c.dialer, srv, c.cfg, fallbackTP, c.tlsConfig)
 	default:
-		return Probe(ctx, c.dialer, c.server, c.cfg, "udp", nil)
+		return Probe(ctx, c.dialer, srv, c.cfg, "udp", nil)
 	}
 }

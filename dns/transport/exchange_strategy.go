@@ -5,6 +5,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/dns"
@@ -162,6 +163,180 @@ func (p *parallelExchange) complete(index int, response *mDNS.Msg, err error) {
 	p.callback(nil, E.Errors(p.errors...))
 }
 
+const DefaultStagger = 400 * time.Millisecond
+
+// ExchangeStaggered fires exchangers[0] immediately and races subsequent exchangers
+// every stagger interval until one passes accept or all fail. If all currently
+// in-flight exchangers fail before the next stagger deadline, the next exchanger
+// is launched immediately.
+func ExchangeStaggered(ctx context.Context, exchangers []AsyncExchanger, stagger time.Duration, accept func(response *mDNS.Msg, err error) bool, callback func(response *mDNS.Msg, err error)) {
+	if len(exchangers) == 0 {
+		callback(nil, E.New("missing exchangers"))
+		return
+	}
+	if len(exchangers) == 1 {
+		exchangers[0](ctx, callback)
+		return
+	}
+	if stagger <= 0 {
+		stagger = DefaultStagger
+	}
+	if accept == nil {
+		accept = func(response *mDNS.Msg, err error) bool {
+			return err == nil
+		}
+	}
+	exchangeCtx, cancel := context.WithCancel(ctx)
+	s := &staggeredExchange{
+		ctx:        exchangeCtx,
+		cancel:     cancel,
+		exchangers: exchangers,
+		stagger:    stagger,
+		accept:     accept,
+		callback:   callback,
+		responses:  make([]*mDNS.Msg, len(exchangers)),
+		errors:     make([]error, len(exchangers)),
+	}
+	s.stopCtx = context.AfterFunc(ctx, s.onParentCancel)
+	s.access.Lock()
+	idx, ex, ok := s.takeNextLocked()
+	s.access.Unlock()
+	if ok {
+		ex(exchangeCtx, func(response *mDNS.Msg, err error) {
+			s.complete(idx, response, err)
+		})
+	}
+}
+
+type staggeredExchange struct {
+	access     sync.Mutex
+	ctx        context.Context
+	cancel     context.CancelFunc
+	stopCtx    func() bool
+	exchangers []AsyncExchanger
+	stagger    time.Duration
+	accept     func(response *mDNS.Msg, err error) bool
+	callback   func(response *mDNS.Msg, err error)
+	responses  []*mDNS.Msg
+	errors     []error
+	launched   int
+	pending    int
+	completed  bool
+	stopped    bool
+	timer      *time.Timer
+	timerGen   uint64
+}
+
+func (s *staggeredExchange) onParentCancel() {
+	s.access.Lock()
+	s.stopped = true
+	if s.timer != nil {
+		s.timer.Stop()
+		s.timer = nil
+	}
+	s.access.Unlock()
+}
+
+func (s *staggeredExchange) takeNextLocked() (int, AsyncExchanger, bool) {
+	if s.completed || s.stopped || s.launched >= len(s.exchangers) {
+		return 0, nil, false
+	}
+	idx := s.launched
+	ex := s.exchangers[idx]
+	s.launched++
+	s.pending++
+	if s.timer != nil {
+		s.timer.Stop()
+		s.timer = nil
+	}
+	if s.launched < len(s.exchangers) {
+		s.timerGen++
+		gen := s.timerGen
+		s.timer = time.AfterFunc(s.stagger, func() {
+			s.onTimer(gen)
+		})
+	}
+	return idx, ex, true
+}
+
+func (s *staggeredExchange) onTimer(gen uint64) {
+	s.access.Lock()
+	if s.completed || s.stopped || s.timerGen != gen {
+		s.access.Unlock()
+		return
+	}
+	idx, ex, ok := s.takeNextLocked()
+	s.access.Unlock()
+	if ok {
+		ex(s.ctx, func(response *mDNS.Msg, err error) {
+			s.complete(idx, response, err)
+		})
+	}
+}
+
+func (s *staggeredExchange) complete(index int, response *mDNS.Msg, err error) {
+	s.access.Lock()
+	if s.completed {
+		s.access.Unlock()
+		return
+	}
+	if s.accept(response, err) {
+		s.completed = true
+		if s.timer != nil {
+			s.timer.Stop()
+			s.timer = nil
+		}
+		stopCtx := s.stopCtx
+		s.access.Unlock()
+		if stopCtx != nil {
+			stopCtx()
+		}
+		s.cancel()
+		s.callback(response, err)
+		return
+	}
+
+	s.responses[index] = response
+	s.errors[index] = err
+	s.pending--
+	if s.pending > 0 {
+		s.access.Unlock()
+		return
+	}
+
+	if !s.stopped && s.launched < len(s.exchangers) {
+		nextIdx, nextEx, ok := s.takeNextLocked()
+		s.access.Unlock()
+		if ok {
+			nextEx(s.ctx, func(resp *mDNS.Msg, rerr error) {
+				s.complete(nextIdx, resp, rerr)
+			})
+		}
+		return
+	}
+
+	s.completed = true
+	if s.timer != nil {
+		s.timer.Stop()
+		s.timer = nil
+	}
+	stopCtx := s.stopCtx
+	responses := s.responses
+	errs := s.errors[:s.launched]
+	s.access.Unlock()
+	if stopCtx != nil {
+		stopCtx()
+	}
+	s.cancel()
+	for i := range errs {
+		if errs[i] == nil {
+			s.callback(responses[i], nil)
+			return
+		}
+	}
+	s.callback(nil, E.Errors(errs...))
+}
+
 func ExchangeWithSearchDomains(ctx context.Context, message *mDNS.Msg, searchDomains []string, selectResolvers func(name string, expanded bool) []adapter.DNSTransport, callback func(response *mDNS.Msg, err error)) {
 	if len(message.Question) != 1 {
 		callback(nil, os.ErrInvalid)
@@ -201,11 +376,11 @@ func exchangeResolvers(ctx context.Context, message *mDNS.Msg, resolvers []adapt
 		callback(nil, dns.RcodeNameError)
 		return
 	}
-	ExchangeSequential(ctx, common.Map(resolvers, func(resolver adapter.DNSTransport) AsyncExchanger {
+	ExchangeStaggered(ctx, common.Map(resolvers, func(resolver adapter.DNSTransport) AsyncExchanger {
 		return func(ctx context.Context, callback func(response *mDNS.Msg, err error)) {
 			resolver.ExchangeAsync(ctx, message, callback)
 		}
-	}), nil, callback)
+	}), DefaultStagger, nil, callback)
 }
 
 func ExchangeNames(ctx context.Context, names []string, question mDNS.Question, exchangerFor func(fqdn string) AsyncExchanger, callback func(response *mDNS.Msg, err error)) {

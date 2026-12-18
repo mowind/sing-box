@@ -311,7 +311,7 @@ func (s *resolvedScope) exchange(ctx context.Context, message *mDNS.Msg, callbac
 			})
 		})
 	}
-	dnsTransport.ExchangeSequential(ctx, serverExchangers, acceptResolvedServerResponse, callback)
+	dnsTransport.ExchangeStaggered(ctx, serverExchangers, dnsTransport.DefaultStagger, acceptResolvedServerResponse, callback)
 }
 
 func (s *resolvedServer) exchange(ctx context.Context, message *mDNS.Msg, callback func(response *mDNS.Msg, err error)) {

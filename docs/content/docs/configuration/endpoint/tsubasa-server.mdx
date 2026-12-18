@@ -99,7 +99,7 @@ Number of Linux `SO_REUSEPORT` UDP receive workers (`>1` fans inbound UDP across
 
 ### transport
 
-Enabled listener transports: list of `udp` and/or `tcp`. Defaults to `["udp"]`.
+Enabled listener transports: list of `udp`, `tcp`, and/or `faketcp` (Linux IPv4 raw socket; requires non-zero `listen_port`, `CAP_NET_RAW`, and `CAP_NET_ADMIN`). Defaults to `["udp"]`.
 
 ### tls
 

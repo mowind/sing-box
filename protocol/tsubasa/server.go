@@ -47,6 +47,8 @@ type ServerEndpoint struct {
 	tlsConfig      tls.ServerConfig
 	serveUDP       bool
 	serveTCP       bool
+	serveFakeTCP   bool
+	fakeTCPAddr    netip.AddrPort
 	workers        int
 	server         *tsubasa.Server
 	deviceOptions  *device.Options
@@ -60,6 +62,9 @@ func NewServerEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 	if len(options.Address) == 0 {
 		return nil, E.New("tsubasa-server: missing address")
 	}
+	if err := validateTunnelPrefixes("tsubasa-server", options.Address); err != nil {
+		return nil, err
+	}
 	if options.Password == "" && options.PSK == "" && len(options.Users) == 0 {
 		return nil, E.New("tsubasa-server: missing password, psk, or users")
 	}
@@ -71,16 +76,36 @@ func NewServerEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 	if len(transports) == 0 {
 		transports = []string{"udp"}
 	}
-	var serveUDP, serveTCP bool
+	var serveUDP, serveTCP, serveFakeTCP bool
 	for _, tp := range transports {
 		switch tp {
 		case "udp":
 			serveUDP = true
 		case "tcp":
 			serveTCP = true
+		case "faketcp":
+			serveFakeTCP = true
 		default:
 			return nil, E.New("tsubasa-server: unknown transport: ", tp)
 		}
+	}
+
+	var fakeTCPAddr netip.AddrPort
+	if serveFakeTCP {
+		listenIP := netip.IPv4Unspecified()
+		if options.Listen != nil {
+			listenIP = netip.Addr(*options.Listen).Unmap()
+			if listenIP == netip.IPv6Unspecified() {
+				listenIP = netip.IPv4Unspecified()
+			}
+		}
+		if !listenIP.Is4() {
+			return nil, E.New("tsubasa-server: faketcp transport requires an IPv4 listen address, got ", listenIP)
+		}
+		if options.ListenPort == 0 {
+			return nil, E.New("tsubasa-server: faketcp transport requires a non-zero listen_port")
+		}
+		fakeTCPAddr = netip.AddrPortFrom(listenIP, options.ListenPort)
 	}
 
 	cfg, _, _, err := buildBaseConfig(options.TsubasaEndpointOptions, logger)
@@ -142,6 +167,8 @@ func NewServerEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 		tlsConfig:      tlsConfig,
 		serveUDP:       serveUDP,
 		serveTCP:       serveTCP,
+		serveFakeTCP:   serveFakeTCP,
+		fakeTCPAddr:    fakeTCPAddr,
 		workers:        options.Workers,
 		localAddresses: options.Address,
 	}
@@ -205,6 +232,7 @@ func (s *ServerEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) e
 			return err
 		}
 		scope.Add(s.listener.Close)
+		var packetConns []net.PacketConn
 		if s.serveUDP {
 			workers := max(s.workers, 1)
 			if workers > 1 && !reusePortSupported {
@@ -220,7 +248,7 @@ func (s *ServerEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) e
 				return err
 			}
 			scope.Add(packetConn.Close)
-			conns := []net.PacketConn{packetConn}
+			packetConns = append(packetConns, packetConn)
 			if workers > 1 && reusePortSupported {
 				localAddr := packetConn.LocalAddr().String()
 				udpNetwork := N.NetworkUDP
@@ -234,13 +262,23 @@ func (s *ServerEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) e
 						break
 					}
 					scope.Add(extra.Close)
-					conns = append(conns, extra)
+					packetConns = append(packetConns, extra)
 				}
 			}
+		}
+		if s.serveFakeTCP {
+			ftConn, fterr := tsubasa.ListenFakeTCP(s.fakeTCPAddr)
+			if fterr != nil {
+				return fterr
+			}
+			scope.Add(ftConn.Close)
+			packetConns = append(packetConns, ftConn)
+		}
+		if len(packetConns) > 0 {
 			s.loopGroup.Add(1)
 			go func() {
 				defer s.loopGroup.Done()
-				_ = s.server.ServePacketConns(scope.Context(), conns)
+				_ = s.server.ServePacketConns(scope.Context(), packetConns)
 			}()
 		}
 		s.started.Store(true)

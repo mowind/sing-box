@@ -70,18 +70,39 @@ func (t *Transport) exchangeAsync(ctx context.Context, message *mDNS.Msg, system
 	}
 	serverOffset := systemConfig.ServerOffset()
 	serverCount := uint32(len(serverSet.transports))
-	attemptExchangers := make([]transport.AsyncExchanger, 0, systemConfig.Attempts*int(serverCount))
-	for range systemConfig.Attempts {
-		for j := range serverCount {
-			serverTransport := serverSet.transports[(serverOffset+j)%serverCount]
-			attemptExchangers = append(attemptExchangers, func(exchangeCtx context.Context, exchangeCallback func(response *mDNS.Msg, err error)) {
-				attemptCtx, cancel := context.WithTimeout(exchangeCtx, systemConfig.Timeout)
-				serverTransport.ExchangeAsync(attemptCtx, transport.NewFanOutRequest(message, message.Question[0].Name, systemConfig.TrustAD), func(response *mDNS.Msg, attemptErr error) {
-					cancel()
-					exchangeCallback(response, attemptErr)
+	if serverCount <= 1 {
+		attemptExchangers := make([]transport.AsyncExchanger, 0, systemConfig.Attempts*int(serverCount))
+		for range systemConfig.Attempts {
+			for j := range serverCount {
+				serverTransport := serverSet.transports[(serverOffset+j)%serverCount]
+				attemptExchangers = append(attemptExchangers, func(exchangeCtx context.Context, exchangeCallback func(response *mDNS.Msg, err error)) {
+					attemptCtx, cancel := context.WithTimeout(exchangeCtx, systemConfig.Timeout)
+					serverTransport.ExchangeAsync(attemptCtx, transport.NewFanOutRequest(message, message.Question[0].Name, systemConfig.TrustAD), func(response *mDNS.Msg, attemptErr error) {
+						cancel()
+						exchangeCallback(response, attemptErr)
+					})
 				})
-			})
+			}
 		}
+		transport.ExchangeSequential(ctx, attemptExchangers, nil, callback)
+		return
+	}
+	attemptExchangers := make([]transport.AsyncExchanger, 0, systemConfig.Attempts)
+	for range systemConfig.Attempts {
+		attemptExchangers = append(attemptExchangers, func(roundCtx context.Context, roundCallback func(response *mDNS.Msg, err error)) {
+			serverExchangers := make([]transport.AsyncExchanger, 0, serverCount)
+			for j := range serverCount {
+				serverTransport := serverSet.transports[(serverOffset+j)%serverCount]
+				serverExchangers = append(serverExchangers, func(exchangeCtx context.Context, exchangeCallback func(response *mDNS.Msg, err error)) {
+					attemptCtx, cancel := context.WithTimeout(exchangeCtx, systemConfig.Timeout)
+					serverTransport.ExchangeAsync(attemptCtx, transport.NewFanOutRequest(message, message.Question[0].Name, systemConfig.TrustAD), func(response *mDNS.Msg, attemptErr error) {
+						cancel()
+						exchangeCallback(response, attemptErr)
+					})
+				})
+			}
+			transport.ExchangeStaggered(roundCtx, serverExchangers, transport.DefaultStagger, nil, roundCallback)
+		})
 	}
 	transport.ExchangeSequential(ctx, attemptExchangers, nil, callback)
 }

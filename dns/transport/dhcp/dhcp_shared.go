@@ -23,13 +23,35 @@ func (t *Transport) exchangeWithTransports(ctx context.Context, message *mDNS.Ms
 }
 
 func (t *Transport) newNameExchanger(message *mDNS.Msg, fqdn string, serverTransports []adapter.DNSTransport) transport.AsyncExchanger {
-	attemptExchangers := make([]transport.AsyncExchanger, 0, t.attempts*len(serverTransports))
-	for range t.attempts {
-		for _, serverTransport := range serverTransports {
-			attemptExchangers = append(attemptExchangers, func(ctx context.Context, callback func(response *mDNS.Msg, err error)) {
-				serverTransport.ExchangeAsync(ctx, transport.NewFanOutRequest(message, fqdn, true), callback)
+	if len(serverTransports) <= 1 {
+		attemptExchangers := make([]transport.AsyncExchanger, 0, t.attempts*len(serverTransports))
+		for range t.attempts {
+			for _, serverTransport := range serverTransports {
+				attemptExchangers = append(attemptExchangers, func(ctx context.Context, callback func(response *mDNS.Msg, err error)) {
+					serverTransport.ExchangeAsync(ctx, transport.NewFanOutRequest(message, fqdn, true), callback)
+				})
+			}
+		}
+		return func(ctx context.Context, callback func(response *mDNS.Msg, err error)) {
+			transport.ExchangeSequential(ctx, attemptExchangers, nil, func(response *mDNS.Msg, err error) {
+				if err != nil {
+					err = E.Cause(err, fqdn)
+				}
+				callback(response, err)
 			})
 		}
+	}
+	attemptExchangers := make([]transport.AsyncExchanger, 0, t.attempts)
+	for range t.attempts {
+		attemptExchangers = append(attemptExchangers, func(roundCtx context.Context, roundCallback func(response *mDNS.Msg, err error)) {
+			serverExchangers := make([]transport.AsyncExchanger, 0, len(serverTransports))
+			for _, serverTransport := range serverTransports {
+				serverExchangers = append(serverExchangers, func(ctx context.Context, callback func(response *mDNS.Msg, err error)) {
+					serverTransport.ExchangeAsync(ctx, transport.NewFanOutRequest(message, fqdn, true), callback)
+				})
+			}
+			transport.ExchangeStaggered(roundCtx, serverExchangers, transport.DefaultStagger, nil, roundCallback)
+		})
 	}
 	return func(ctx context.Context, callback func(response *mDNS.Msg, err error)) {
 		transport.ExchangeSequential(ctx, attemptExchangers, nil, func(response *mDNS.Msg, err error) {
