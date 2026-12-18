@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing/common"
+	E "github.com/sagernet/sing/common/exceptions"
 	F "github.com/sagernet/sing/common/format"
 	"github.com/sagernet/sing/common/observable"
 	"github.com/sagernet/sing/service/filemanager"
@@ -139,10 +140,16 @@ func (f *defaultFactory) NewLogger(tag string) ContextLogger {
 }
 
 func (f *defaultFactory) Subscribe() (subscription observable.Subscription[Entry], done <-chan struct{}, err error) {
+	if f.observer == nil {
+		return nil, nil, E.New("log observer not started")
+	}
 	return f.observer.Subscribe()
 }
 
 func (f *defaultFactory) UnSubscribe(sub observable.Subscription[Entry]) {
+	if f.observer == nil {
+		return
+	}
 	f.observer.UnSubscribe(sub)
 }
 

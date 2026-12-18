@@ -1,15 +1,21 @@
 package clashapi
 
 import (
+	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/trafficcontrol"
 	"github.com/sagernet/sing-box/common/urltest"
+	"github.com/sagernet/sing-box/experimental/clashmode"
 	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/service"
 	"github.com/stretchr/testify/require"
 )
 
@@ -123,4 +129,46 @@ func TestGetDiagEndpoint(t *testing.T) {
 	require.NotContains(t, raw, `"leak"`)
 	require.Contains(t, raw, "10.9.0.2")
 	require.Contains(t, raw, "pn 10 inflight 0")
+}
+
+func TestNewServerWithUnstartedLogFactoryDoesNotPanic(t *testing.T) {
+	ctx := service.ContextWithDefaultRegistry(context.Background())
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	logFactory := log.NewDefaultFactory(ctx, log.Formatter{}, io.Discard, "", nil, true)
+
+	service.MustRegisterPtr(ctx, trafficcontrol.NewManager())
+	service.MustRegisterPtr(ctx, urltest.NewHistoryStorage())
+	service.MustRegisterPtr(ctx, clashmode.NewManager(ctx, logFactory.NewLogger("clash-mode"), "", nil))
+
+	// Before Start(), Subscribe returns an error cleanly rather than panicking.
+	_, _, subErr := logFactory.Subscribe()
+	require.Error(t, subErr)
+	logFactory.UnSubscribe(nil)
+
+	svc, err := NewServer(ctx, logFactory, option.ClashAPIOptions{
+		ExternalController: "127.0.0.1:9090",
+	})
+	require.NoError(t, err)
+
+	// Start logFactory then initialize clashapi server, mirroring box.go lifecycle.
+	require.NoError(t, logFactory.Start())
+	defer logFactory.Close()
+
+	scope := adapter.NewScope(ctx, logFactory.NewLogger("test"))
+	defer scope.Close()
+	require.NoError(t, svc.Start(adapter.StartStateInitialize, scope))
+
+	logFactory.Logger().Info("after-start-ring-log")
+	srv := svc.(*Server)
+	require.Eventually(t, func() bool {
+		lines, _, _ := srv.logRing.After(0, log.LevelTrace, 10)
+		for _, l := range lines {
+			if l.Payload == "after-start-ring-log" {
+				return true
+			}
+		}
+		return false
+	}, time.Second, 10*time.Millisecond)
 }

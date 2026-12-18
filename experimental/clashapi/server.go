@@ -50,6 +50,7 @@ type Server struct {
 	outbound       adapter.OutboundManager
 	endpoint       adapter.EndpointManager
 	logger         log.Logger
+	logFactory     log.ObservableFactory
 	httpServer     *http.Server
 	trafficManager *trafficcontrol.Manager
 	urlTestHistory *urltest.HistoryStorage
@@ -57,7 +58,6 @@ type Server struct {
 	logDebug       bool
 	startedAt      time.Time
 	logRing        *logRing
-	stopLogRing    func()
 
 	externalController       bool
 	externalUI               string
@@ -85,8 +85,9 @@ func NewServer(ctx context.Context, logFactory log.ObservableFactory, options op
 		router:    service.FromContext[adapter.Router](ctx),
 		dnsRouter: service.FromContext[adapter.DNSRouter](ctx),
 		outbound:  service.FromContext[adapter.OutboundManager](ctx),
-		endpoint:  service.FromContext[adapter.EndpointManager](ctx),
-		logger:    logFactory.NewLogger("clash-api"),
+		endpoint:                 service.FromContext[adapter.EndpointManager](ctx),
+		logger:                   logFactory.NewLogger("clash-api"),
+		logFactory:               logFactory,
 		httpServer: &http.Server{
 			Addr:    options.ExternalController,
 			Handler: chiRouter,
@@ -117,7 +118,6 @@ func NewServer(ctx context.Context, logFactory log.ObservableFactory, options op
 		AllowPrivateNetwork: options.AccessControlAllowPrivateNetwork,
 		MaxAge:              300,
 	})
-	s.stopLogRing = s.logRing.Attach(ctx, logFactory)
 	chiRouter.Use(cors.Handler)
 	isLoopback := isLoopbackListenAddr(options.ExternalController)
 	explicitCORS := len(options.AccessControlAllowOrigin) > 0
@@ -163,16 +163,18 @@ func (s *Server) Name() string {
 }
 
 func (s *Server) Start(stage adapter.StartStage, scope *adapter.Scope) error {
-	if stage != adapter.StartStateStarted {
+	switch stage {
+	case adapter.StartStateInitialize:
+		if s.externalController && s.logRing != nil && s.logFactory != nil {
+			stopLogRing := s.logRing.Attach(scope.Context(), s.logFactory)
+			scope.Add(func() error {
+				stopLogRing()
+				return nil
+			})
+		}
 		return nil
-	}
-	if s.stopLogRing != nil {
-		scope.Add(func() error {
-			s.stopLogRing()
-			return nil
-		})
-	}
-	if s.externalController {
+	case adapter.StartStateStarted:
+		if s.externalController {
 		s.checkAndDownloadExternalUI()
 		var (
 			listener net.Listener
@@ -193,10 +195,11 @@ func (s *Server) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		s.logger.Info("restful api listening at ", listener.Addr())
 		go func() {
 			err = s.httpServer.Serve(listener)
-			if err != nil && !errors.Is(err, http.ErrServerClosed) {
-				s.logger.Error("external controller serve error: ", err)
-			}
-		}()
+				if err != nil && !errors.Is(err, http.ErrServerClosed) {
+					s.logger.Error("external controller serve error: ", err)
+				}
+			}()
+		}
 	}
 	return nil
 }
