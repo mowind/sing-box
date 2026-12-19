@@ -25,7 +25,14 @@ title: Tsubasa Server
   ],
   "workers": 1,
   "transport": ["udp"],
+  "listen_port_range": "",
   "tls": {},
+  "max_rate": "",
+  "look": "",
+  "look_target": "",
+  "carry_listen": "",
+  "carry_password": "",
+  "carry_psk": "",
   "system": false,
   "name": "",
   "mtu": 1380,
@@ -44,7 +51,7 @@ title: Tsubasa Server
   "fec": {
     "enabled": false,
     "max_gen": 16,
-    "min_redundancy": 1,
+    "min_redundancy": 0,
     "max_redundancy": 16,
     "flush_interval": "25ms",
     "adapt_interval": "2s",
@@ -99,11 +106,39 @@ Number of Linux `SO_REUSEPORT` UDP receive workers (`>1` fans inbound UDP across
 
 ### transport
 
-Enabled listener transports: list of `udp`, `tcp`, and/or `faketcp` (Linux IPv4 raw socket; requires non-zero `listen_port`, `CAP_NET_RAW`, and `CAP_NET_ADMIN`). Defaults to `["udp"]`.
+Enabled listener transports: list of `udp`, `tcp`, and/or `faketcp` (FakeTCP wire carrying datagrams under TCP headers; on Linux raw socket IPv4, requires a non-zero port, `CAP_NET_RAW`, and `CAP_NET_ADMIN`; the server is Linux-only for fake-TCP, Windows clients dial it through WinDivert). Defaults to `["udp"]`. With `look`, a single transport must match the look: `udp` for `quic`; `tcp` or `faketcp` for `tls`.
+
+### listen_port_range
+
+Port range to listen on, `"FIRST-LAST"` (ports 1–65535, at most 64 ports; e.g. `"15300-15307"`), combined with the Listen Fields `listen` host. Mutually exclusive with `listen_port`. Applies to UDP and fake-TCP listeners only: it is rejected when `transport` is TCP-only. Clients told of the range keep one trial flow beyond what they use, and each end moves its traffic to the flow that loses least in its direction; a new session is made on a port that answers. `paths` is then the most flows that carry traffic each way. Defaults to a single port.
 
 ### tls
 
-TLS configuration, see [TLS](/configuration/shared/tls/#inbound). Used for incoming `tcp` fallback connections.
+TLS configuration, see [TLS](/configuration/shared/tls/#inbound). Used for incoming `tcp` fallback connections. Not used when `look` is set: under a look the listener opens as the look's site does.
+
+### look
+
+How the wire looks: `quic` or `tls` (empty or `none` disables), replacing `obfs` and `tls`. `quic` answers as a browser's HTTP/3 handshake and shapes every packet as a QUIC packet over UDP; `tls` opens as a TLS handshake over TCP or fake-TCP. A look requires a single matching transport: `quic` with `udp`, `tls` with `tcp` or `faketcp`. Cannot be combined with `obfs.enabled` or `tls.enabled`.
+
+### look_target
+
+Real site `host:port` that traffic not from a client is carried to, so probes reach that site: for `quic`, the site's UDP port as HTTP/3 (choose a site that serves HTTP/3 for the name); for `tls` and fake-TCP, its TCP port of the same number. A stranger's flow is answered by the site (at most three times what it sent); empty means such traffic gets no answer and a stranger's SYN none. Choose a site whose protocol matches the look; the server logs warnings when the site does not answer as expected.
+
+### max_rate
+
+Optional shared rate cap for streams the server sends, e.g. `100M` (bits/s; `k`/`M`/`G` suffixes accepted; IP and UDP headers counted). The cap is shared by all clients: each packet takes its time at that rate and a client's next packet waits for the end of it, so clients that send all they can take turns and one that sends little leaves the rest to the others. Packets are not held to it. Unset means no cap.
+
+### carry_listen
+
+`HOST:FIRST-LAST` or `HOST:PORT` to listen for the last hop of relay chains (`tsubasa-middle`). With it the server can be the end of a chain: clients connect through relays with `via`/`via_psk`, the relays carry bytes they cannot read, and the session is end-to-end with this server under each client's own `password` or `psk`. Requires `carry_password` or `carry_psk`, which must differ from the server's own `password`/`psk` and every user credential. The chain's last hop is carried over UDP: with `look`, only `quic` is allowed (`tls` is for the TCP stream transport and fake-TCP and is rejected here). Streams go end to end; each hop repairs its own loss and has its own look.
+
+### carry_password
+
+Chain passphrase shared with the relays and the server at the chain's end (the same secret convention as `password`). Required with `carry_listen` unless `carry_psk` is set; mutually exclusive with `carry_psk`; must not equal the server's `password`/`psk` or any user's credentials.
+
+### carry_psk
+
+Pre-derived 32-byte chain key encoded as base64 or 64-character hex, the PSK form of `carry_password`. Mutually exclusive with `carry_password`.
 
 ### system
 
@@ -151,11 +186,11 @@ Disable post-quantum ML-KEM-768 key upgrade after handshake.
 
 ### obfs
 
-Outer UDP obfuscation settings (`none` or `tls` 5-byte record header prefix). `obfs.enabled` must match the client; `obfs.prefix` is client-side only and does not need to match the server.
+Outer UDP obfuscation settings (`none` or `tls` 5-byte record header prefix). `obfs.enabled` must match the client; `obfs.prefix` is client-side only and does not need to match the server. Replaced by `look` when set; `obfs.enabled` cannot be combined with `look`. Listening on a non-loopback address without `obfs` or `look` logs a warning once.
 
 ### fec
 
-Adaptive GF(256) forward error correction and HARQ retransmission settings. `fec.enabled` must match the client; client `paths` is client-side only and works against a single server UDP port.
+Adaptive GF(256) forward error correction and HARQ retransmission settings. `fec.enabled` must match the client; client `paths` is client-side only. `min_redundancy` defaults to `0`: on a path that has long lost nothing, repairs are sent only where they cost little (wide generations for a full stream, none for a thin one), while any loss resets this calm state; `1` or more keeps at least that many repairs per generation.
 
 ### reorder
 
@@ -163,7 +198,13 @@ Receiver packet reorder buffer settings.
 
 ### streams
 
-Reliable multiplexed stream (`tcp`, enabled by default) and unreliable sequenced datagram (`udp`) support over UDP.
+Reliable multiplexed stream (`tcp`, enabled by default) and unreliable sequenced datagram (`udp`) support over UDP. In 1.0.0-rc.3 streams are carried in stripes; stream support has its own capability bit, so against an rc.2–rc.2.5 peer the session still comes up and carries packets, but TCP falls back to packets instead of streams. Both ends need this build to carry TCP as streams. A one-way stream is no longer taken for a dead path, which also needs both ends on this build.
+
+内存限额与发送缓冲（yamabiko rc.3 行为）：当进程设置了内存限额（sing-box 的 `memory_limit` debug 选项，或 Go 运行时的 `GOMEMLIMIT` 环境变量）时，每个流尚未发送的缓冲为该限额的 1/32，且不少于 64 kB；未设置限额或限额不低于 256 MB 时，沿用流层默认的 8 MB。该行为不新增配置字段，由进程内存限额自动推导。
+
+### Wire compatibility
+
+Wire protocol 1 is unchanged: handshake and packets interoperate with 1.0.0-rc.2 through rc.2.5. Streams are not carried across those releases (see `streams`); keepalive answering on a one-way stream and session hand-over at a `hop` also need both ends on rc.3.
 
 ### cc
 

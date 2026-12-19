@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/common/tls"
+	"github.com/sagernet/sing-box/transport/tsubasa/mimic"
 	"github.com/sagernet/sing-box/transport/tsubasa/rstream"
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -22,13 +23,9 @@ import (
 )
 
 const (
-	handshakeTimeout       = 5 * time.Second
-	handshakeRetry         = 250 * time.Millisecond
 	pqTickInterval         = 250 * time.Millisecond
 	pqHandshakeTimeout     = 10 * time.Second
 	autoUDPTimeout         = 8 * time.Second
-	pathTick               = 10 * time.Millisecond
-	pathAckInterval        = 250 * time.Millisecond
 	streamHandshakeTimeout = 10 * time.Second
 	streamReconnectMin     = 200 * time.Millisecond
 	streamReconnectMax     = 5 * time.Second
@@ -58,6 +55,7 @@ type ClientOptions struct {
 	TLSConfig      tls.Config
 	Transport      string // "udp" (default), "tcp", "auto"
 	Config         Config
+	ViaPSK         []byte // when set, the client is carried over another relay with this pre-shared key
 	Calibrate      bool
 	DiscoverMTU    bool
 	Keepalive      time.Duration
@@ -66,45 +64,52 @@ type ClientOptions struct {
 }
 
 type Client struct {
-	ctx                  context.Context
-	cancel               context.CancelFunc
-	logger               logger.ContextLogger
-	dialer               N.Dialer
-	server               M.Socksaddr
-	servers              []M.Socksaddr
-	serverIdx            atomic.Int32
-	tlsConfig            tls.Config
-	transport            string
-	cfg                  Config
-	obf                  *Obfuscator
-	calibrate            bool
-	discoverMTU          bool
-	keepalive            time.Duration
-	reportInterval       time.Duration
-	autoUDPTimeout       time.Duration
-	autoUDPProbeMin      time.Duration
-	autoUDPProbeMax      time.Duration
+	ctx                   context.Context
+	cancel                context.CancelFunc
+	logger                logger.ContextLogger
+	dialer                N.Dialer
+	server                M.Socksaddr
+	servers               []M.Socksaddr
+	serverIdx             atomic.Int32
+	tlsConfig             tls.Config
+	transport             string
+	cfg                   Config
+	obf                   *Obfuscator
+	calibrate             bool
+	discoverMTU           bool
+	keepalive             time.Duration
+	reportInterval        time.Duration
+	autoUDPTimeout        time.Duration
+	autoUDPProbeMin       time.Duration
+	autoUDPProbeMax       time.Duration
 	autoUDPRetryCooldown  time.Duration
 	autoWireLossTrigger   float64
 	autoWireSilentTrigger time.Duration
 	autoWireProbeWait     time.Duration
 	drainQuiet            time.Duration
-	drainMaxLinger       time.Duration
-	drainCheckInterval   time.Duration
-	handler              ClientHandler
-	resWin               *residualWindow
-	diag                 *LossDiag
-	pacer                *Pacer
-	pacerMu              sync.Mutex
-	autoFecMin           atomic.Int64
-	autotuneSettle       time.Duration
-	autotuneMeasure      time.Duration
-	autotuneWatch        time.Duration
-	autotuneWatchSample  time.Duration
-	lastScore            atomic.Int32
-	lastVerdict          atomic.Value
+	drainMaxLinger        time.Duration
+	drainCheckInterval    time.Duration
+	handler               ClientHandler
+	resWin                *residualWindow
+	diag                  *LossDiag
+	pacer                 *Pacer
+	pacerMu               sync.Mutex
+	autoFecMin            atomic.Int64
+	autotuneSettle        time.Duration
+	autotuneMeasure       time.Duration
+	autotuneWatch         time.Duration
+	autotuneWatchSample   time.Duration
+	lastScore             atomic.Int32
+	lastVerdict           atomic.Value
+	useFakeTCP            atomic.Bool
+	chain                 *Client
+	hsMu                  sync.Mutex
+	exp                   explorer
+	rateOnce              sync.Once
+	rateLine              *rateLine
 
 	mu               sync.Mutex
+	dial             map[string]*dialPlan
 	suspended        bool
 	draining         bool
 	drainCancel      context.CancelFunc
@@ -115,14 +120,24 @@ type Client struct {
 	stateUpdated     chan struct{}
 	loopDone         chan struct{}
 	lastDataActivity atomic.Int64
+	began            uint16
+	wayOut           net.IP
+	sessionOf        string
+	lastHS           time.Time
+	lastRX           time.Time
+	lastTX           time.Time
+	reading          *Link
+	tun              wireConn
 
 	// Active UDP session state
-	udpMu       sync.Mutex
-	udpLink     *Link
-	udpConns    []net.Conn
-	udpWriters  []*udpBatchWriter
-	udpReorder  *ReorderBuffer
-	udpReorderM sync.Mutex
+	udpMu           sync.Mutex
+	udpLink         *Link
+	udpWire         wireConn
+	udpFakeTCP      bool
+	udpConns        []net.Conn
+	udpWriters      []*udpBatchWriter
+	udpReorder      *ReorderBuffer
+	udpReorderM     sync.Mutex
 	udpCalib        *Calibrator
 	udpLastTX       atomic.Int64
 	udpLastRX       atomic.Int64
@@ -131,7 +146,7 @@ type Client struct {
 	calWin          Window
 	calMaxWire      int
 	calFakeTCP      bool
-	udpSesDone      chan struct{}
+	udpSesDone      <-chan struct{}
 
 	// Active TCP/TLS session state
 	tcpMu   sync.Mutex
@@ -142,11 +157,12 @@ type Client struct {
 	hops   map[int]HopStatus
 
 	// Reliable stream mux over UDP
-	streamMu   sync.Mutex
-	streams    *rstream.Conn
-	streamTk   uint32
-	streamRef  atomic.Pointer[clientStreamRef]
-	lastResume *rstream.Resume
+	streamMu     sync.Mutex
+	streams      *rstream.Conn
+	streamTk     uint32
+	streamRef    atomic.Pointer[clientStreamRef]
+	streamServer string
+	lastResume   *rstream.Resume
 
 	txBufPool  sync.Pool
 	txSlabPool sync.Pool
@@ -158,9 +174,6 @@ type clientStreamRef struct {
 }
 
 func NewClient(options ClientOptions) (*Client, error) {
-	if err := options.Config.Validate(); err != nil {
-		return nil, err
-	}
 	tp := options.Transport
 	if tp == "" {
 		tp = "udp"
@@ -169,6 +182,34 @@ func NewClient(options ClientOptions) (*Client, error) {
 	case "udp", "tcp", "auto", "faketcp", "faketcp-auto":
 	default:
 		return nil, E.New("tsubasa: invalid transport: ", tp)
+	}
+	cfg := options.Config
+	switch {
+	case tp == "faketcp":
+		if cfg.Transport == "" || cfg.Transport == "udp" {
+			cfg.Transport = "faketcp"
+		}
+	case tp == "faketcp-auto":
+		if cfg.Transport == "" || cfg.Transport == "udp" {
+			cfg.Transport = "auto"
+		}
+	case tp == "udp":
+		if cfg.Transport == "faketcp" {
+			tp = "faketcp"
+		}
+	case tp == "tcp" || tp == "auto":
+		if cfg.Transport == "faketcp" {
+			cfg.Transport = "udp"
+		}
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	if cfg.Look != "" && cfg.LookName == "" {
+		return nil, E.New("tsubasa: a look needs the server name to ask for (LookName)")
+	}
+	if cfg.Look == "tls" && tp != "tcp" && tp != "faketcp" {
+		return nil, errLookNeedsStream
 	}
 	if options.Keepalive <= 0 {
 		options.Keepalive = 15 * time.Second
@@ -190,36 +231,73 @@ func NewClient(options ClientOptions) (*Client, error) {
 		cancel()
 		return nil, E.New("tsubasa: missing server address")
 	}
+	var chain *Client
+	if options.ViaPSK != nil {
+		port := NewCarryPort()
+		hopCfg := cfg
+		hopCfg.PSK = options.ViaPSK
+		hopCfg.Peers = nil
+		hopCfg.carry = nil
+		hopCfg.bare = true
+		hopCfg.noBare = false
+		var chainErr error
+		chain, chainErr = NewClient(ClientOptions{
+			Context:        options.Context,
+			Logger:         options.Logger,
+			Dialer:         options.Dialer,
+			Server:         options.Server,
+			Servers:        options.Servers,
+			TLSConfig:      options.TLSConfig,
+			Transport:      options.Transport,
+			Config:         hopCfg,
+			Keepalive:      options.Keepalive,
+			ReportInterval: options.ReportInterval,
+			Handler:        carryApp{port: port},
+		})
+		if chainErr != nil {
+			_ = port.Close()
+			cancel()
+			return nil, chainErr
+		}
+		inner := carriedConfig(cfg)
+		inner.MaxWire, _ = CarriedSizes(cfg.maxWire())
+		inner.carry = port
+		inner.wayOutOf = func(*net.UDPAddr) (net.IP, error) {
+			return carriedFar.IP, nil
+		}
+		cfg = inner
+	}
 	c := &Client{
-		ctx:                  ctx,
-		cancel:               cancel,
-		logger:               options.Logger,
-		dialer:               options.Dialer,
-		server:               servers[0],
-		servers:              servers,
-		tlsConfig:            options.TLSConfig,
-		transport:            tp,
-		cfg:                  options.Config,
-		obf:                  options.Config.newObfuscator(),
-		calibrate:            options.Calibrate,
-		discoverMTU:          options.DiscoverMTU,
-		keepalive:            options.Keepalive,
-		reportInterval:       options.ReportInterval,
-		autoUDPTimeout:       autoUDPTimeout,
-		autoUDPProbeMin:      autoUDPProbeMin,
-		autoUDPProbeMax:      autoUDPProbeMax,
+		ctx:                   ctx,
+		cancel:                cancel,
+		logger:                options.Logger,
+		dialer:                options.Dialer,
+		server:                servers[0],
+		servers:               servers,
+		tlsConfig:             options.TLSConfig,
+		transport:             tp,
+		cfg:                   cfg,
+		obf:                   cfg.newObfuscator(),
+		calibrate:             options.Calibrate,
+		discoverMTU:           options.DiscoverMTU,
+		keepalive:             options.Keepalive,
+		reportInterval:        options.ReportInterval,
+		autoUDPTimeout:        autoUDPTimeout,
+		autoUDPProbeMin:       autoUDPProbeMin,
+		autoUDPProbeMax:       autoUDPProbeMax,
 		autoUDPRetryCooldown:  autoUDPRetryCooldown,
 		autoWireLossTrigger:   defaultAutoWireLossTrigger,
 		autoWireSilentTrigger: defaultAutoWireSilentTrigger,
 		autoWireProbeWait:     defaultAutoWireProbeWait,
 		drainQuiet:            defaultDrainQuiet,
-		drainMaxLinger:       defaultDrainMaxLinger,
-		drainCheckInterval:   defaultDrainCheck,
-		handler:              options.Handler,
-		resWin:               newResidualWindow(60 * time.Second),
-		diag:                 NewLossDiag(),
-		pacer:                NewPacer(0),
-		stateUpdated:         make(chan struct{}),
+		drainMaxLinger:        defaultDrainMaxLinger,
+		drainCheckInterval:    defaultDrainCheck,
+		handler:               options.Handler,
+		resWin:                newResidualWindow(60 * time.Second),
+		diag:                  NewLossDiag(),
+		pacer:                 NewPacer(0),
+		stateUpdated:          make(chan struct{}),
+		chain:                 chain,
 		txBufPool: sync.Pool{
 			New: func() any {
 				b := make([]byte, 0, 2048)
@@ -232,6 +310,10 @@ func NewClient(options ClientOptions) (*Client, error) {
 				return &b
 			},
 		},
+	}
+	if chain != nil {
+		c.server = M.SocksaddrFromNet(carriedFar)
+		c.servers = []M.Socksaddr{c.server}
 	}
 	c.lastScore.Store(-1)
 	return c, nil
@@ -292,6 +374,12 @@ func (c *Client) snapshotHops() []HopStatus {
 }
 
 func (c *Client) Start() {
+	if c.chain != nil {
+		c.chain.Start()
+		if c.cfg.carry != nil {
+			startCarryPump(c.ctx, c.cfg.carry, c.chain)
+		}
+	}
 	c.loopDone = make(chan struct{})
 	go c.run()
 }
@@ -305,6 +393,12 @@ func (c *Client) Close() error {
 		<-c.loopDone
 	}
 	c.closeStreams()
+	if c.cfg.carry != nil {
+		_ = c.cfg.carry.Close()
+	}
+	if c.chain != nil {
+		_ = c.chain.Close()
+	}
 	return nil
 }
 
@@ -607,12 +701,24 @@ func (c *Client) setReady(ready bool, transport string, err error) {
 }
 
 func (c *Client) closeCurrentTransport() {
+	c.mu.Lock()
 	c.udpMu.Lock()
+	wire := c.udpWire
 	conns := c.udpConns
+	c.tun = nil
+	c.reading = nil
 	c.udpConns = nil
 	c.udpWriters = nil
 	c.udpLink = nil
+	c.udpWire = nil
+	c.udpReorder = nil
+	c.udpCalib = nil
+	c.udpSesDone = nil
 	c.udpMu.Unlock()
+	c.mu.Unlock()
+	if wire != nil {
+		_ = wire.Close()
+	}
 	for _, conn := range conns {
 		_ = conn.Close()
 	}
@@ -628,7 +734,7 @@ func (c *Client) closeCurrentTransport() {
 
 type autoProbeResult struct {
 	sc         *StreamConn
-	conn       net.Conn
+	conn       wireConn
 	link       *Link
 	promoteUDP bool
 }
@@ -639,10 +745,10 @@ func (c *Client) run() {
 	useFakeTCP := c.transport == "faketcp"
 	var tcpFallbackAt time.Time
 	var fakeFallbackAt time.Time
-	var promotedConn net.Conn
+	var promotedConn wireConn
 	var promotedLink *Link
 	var fallbackSC *StreamConn
-	var fallbackFakeConn net.Conn
+	var fallbackFakeConn wireConn
 	var fallbackLink *Link
 	defer func() {
 		if promotedConn != nil {
@@ -663,6 +769,7 @@ func (c *Client) run() {
 		stateUpdated := c.stateUpdated
 		c.restarting = false
 		c.mu.Unlock()
+		c.useFakeTCP.Store(useFakeTCP)
 		if suspended {
 			if promotedConn != nil {
 				_ = promotedConn.Close()
@@ -891,196 +998,66 @@ func (c *Client) unwrapUDP(pkt []byte) ([]byte, error) {
 	return pkt, nil
 }
 
-func (c *Client) dialUDPHandsake(ctx context.Context) (net.Conn, *Link, error) {
+func (c *Client) dialUDPHandsake(ctx context.Context) (wireConn, *Link, error) {
 	return c.dialDatagramHandshake(ctx, false)
 }
 
-func (c *Client) dialDatagramHandshake(ctx context.Context, fakeTCP bool) (net.Conn, *Link, error) {
-	dialCtx, cancel := context.WithTimeout(ctx, handshakeTimeout)
-	defer cancel()
+func (c *Client) dialDatagramHandshake(ctx context.Context, fakeTCP bool) (wireConn, *Link, error) {
 	srv := c.currentServer()
-	var conn net.Conn
-	var err error
-	if fakeTCP {
-		conn, err = dialFakeTCP(dialCtx, c.dialer, srv, handshakeTimeout)
-	} else {
-		conn, err = c.dialer.DialContext(dialCtx, N.NetworkUDP, srv)
+	target := srv
+	var addr *net.UDPAddr
+	if srv.IsIP() {
+		addr = c.dialAddr(srv.UDPAddr())
+		target = M.SocksaddrFromNet(addr)
 	}
+	cfg := c.wireConfig(fakeTCP)
+	tun, l, err := dialHandshakeWith(ctx, c.dialer, target, cfg, c.obf)
 	if err != nil {
+		if addr != nil {
+			if next := c.dialFailed(srv.UDPAddr(), addr); next != 0 && c.logger != nil {
+				c.logger.Info("tsubasa: no answer on port ", addr.Port, ": the next handshake goes to port ", next)
+			}
+		}
 		return nil, nil, err
 	}
-	stopCancel := context.AfterFunc(ctx, func() { _ = conn.SetReadDeadline(time.Now()) })
-	fail := func(ferr error) (net.Conn, *Link, error) {
-		stopCancel()
-		_ = conn.Close()
-		return nil, nil, ferr
-	}
-	if !fakeTCP {
-		if rcvBuf := setUDPSocketBuffers(conn); rcvBuf > 0 && rcvBuf < 1<<20 && c.logger != nil {
-			c.logger.Warn("tsubasa: UDP receive buffer capped at ", rcvBuf, " bytes; consider raising net.core.rmem_max or granting CAP_NET_ADMIN")
-		}
-	}
-
-	type attempt struct {
-		init *Initiator
-		sent time.Time
-	}
-	var tries []attempt
-	end := time.Now().Add(handshakeTimeout)
-	wait := handshakeRetry
-	buf := make([]byte, 2048)
-
-	var sess *Session
-	var hsRTT time.Duration
-	for {
-		init, err := c.cfg.newInitiator()
-		if err != nil {
-			return fail(err)
-		}
-		hello, err := init.Hello()
-		if err != nil {
-			return fail(err)
-		}
-		now := time.Now()
-		if _, err := conn.Write(c.wrapUDP(hello)); err != nil {
-			return fail(err)
-		}
-		tries = append(tries, attempt{init: init, sent: now})
-		stepEnd := now.Add(wait)
-		if stepEnd.After(end) {
-			stepEnd = end
-		}
-		for time.Now().Before(stepEnd) {
-			if ctx.Err() != nil {
-				return fail(ctx.Err())
-			}
-			_ = conn.SetReadDeadline(stepEnd)
-			n, err := conn.Read(buf)
-			if err != nil {
-				if isTimeoutErr(err) {
-					break
-				}
-				return fail(err)
-			}
-			pkt, err := c.unwrapUDP(buf[:n])
-			if err != nil {
-				continue
-			}
-			for j := len(tries) - 1; j >= 0; j-- {
-				s, err := tries[j].init.Finish(pkt)
-				if err == nil {
-					sess = s
-					hsRTT = time.Since(tries[j].sent)
-					break
-				}
-				var ve *VersionError
-				if errors.As(err, &ve) {
-					return fail(ve)
-				}
-			}
-			if sess != nil {
-				break
-			}
-		}
-		if sess != nil {
-			break
-		}
-		if !time.Now().Before(end) {
-			return fail(errors.New("tsubasa: handshake timeout"))
-		}
-		wait *= 2
-	}
-	_ = conn.SetReadDeadline(time.Time{})
-	linkCfg := c.cfg
-	if fakeTCP {
-		linkCfg.MaxWire = max(linkCfg.maxWire()-fakeTCPWireOverhead, 256)
-	}
-	l, err := linkCfg.newLink(sess)
-	if err != nil {
-		return fail(err)
-	}
-
-	var pqRTT time.Duration
-	if l.PQPending() {
-		pqStart := time.Now()
-		if err := c.runUDPPQ(ctx, conn, l); err != nil {
-			return fail(err)
-		}
-		pqRTT = time.Since(pqStart)
-	}
-	if !stopCancel() {
-		return fail(ctx.Err())
-	}
-	_ = conn.SetReadDeadline(time.Time{})
-	c.udpHandshakeRTT.Store(int64(hsRTT))
-	wireName := "UDP"
-	if fakeTCP {
-		wireName = "FakeTCP"
-	}
-	c.logger.Info("tsubasa: ", wireName, " session ", l.ID(), " -> ", srv, " up (rtt=", hsRTT.Round(time.Millisecond), ", pq=", l.sess.Upgraded(), " ", pqRTT.Round(time.Millisecond), ", streams=", l.Has(CapStream), ", datagrams=", l.Has(CapDatagram), ")")
-	return conn, l, nil
+	c.udpHandshakeRTT.Store(int64(l.HandshakeRTT()))
+	return tun, l, nil
 }
 
-func (c *Client) runUDPPQ(ctx context.Context, conn net.Conn, l *Link) error {
-	first, err := l.PQInitiate()
-	if err != nil {
-		return err
+// currentTun returns the active UDP wire and its link.
+func (c *Client) currentTun() (wireConn, *Link) {
+	c.mu.Lock()
+	c.udpMu.Lock()
+	tun, l := c.udpWire, c.udpLink
+	c.udpMu.Unlock()
+	c.mu.Unlock()
+	return tun, l
+}
+
+// writeUDPWire sends one sealed datagram over tun, noting the send time.
+func (c *Client) writeUDPWire(tun wireConn, sealed []byte) error {
+	c.udpLastTX.Store(time.Now().UnixNano())
+	_, err := tun.Write(sealed)
+	return err
+}
+
+// writeCurrentUDP sends one sealed datagram over whichever wire is active now.
+func (c *Client) writeCurrentUDP(sealed []byte) error {
+	tun, _ := c.currentTun()
+	if tun == nil {
+		return errors.New("tsubasa: no active session")
 	}
-	for _, w := range first {
-		if _, err := conn.Write(c.wrapUDP(w)); err != nil {
-			return err
-		}
-	}
-	deadline := time.Now().Add(pqHandshakeTimeout)
-	nextTick := time.Now().Add(pqTickInterval)
-	buf := make([]byte, maxDatagram)
-	for l.PQPending() {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if err := l.PQErr(); err != nil {
-			return err
-		}
-		now := time.Now()
-		if !now.Before(deadline) {
-			return errors.New("tsubasa: post-quantum exchange timed out")
-		}
-		if !now.Before(nextTick) {
-			for _, w := range l.PQTick() {
-				_, _ = conn.Write(c.wrapUDP(w))
-			}
-			nextTick = now.Add(pqTickInterval)
-		}
-		rd := nextTick
-		if deadline.Before(rd) {
-			rd = deadline
-		}
-		_ = conn.SetReadDeadline(rd)
-		n, err := conn.Read(buf)
-		if err != nil {
-			if isTimeoutErr(err) {
-				continue
-			}
-			return err
-		}
-		pkt, err := c.unwrapUDP(buf[:n])
-		if err != nil {
-			continue
-		}
-		evs, err := l.Decode(pkt)
-		if err != nil {
-			continue
-		}
-		for _, ev := range evs {
-			if ev.Type == EventReply {
-				for _, w := range ev.Reply {
-					_, _ = conn.Write(c.wrapUDP(w))
-				}
-			}
-		}
-	}
-	_ = conn.SetReadDeadline(time.Time{})
-	return nil
+	return c.writeUDPWire(tun, sealed)
+}
+
+// currentWireIs says whether tun is still the active UDP wire.
+func (c *Client) currentWireIs(tun wireConn) bool {
+	c.mu.Lock()
+	c.udpMu.Lock()
+	same := c.udpWire == tun
+	c.udpMu.Unlock()
+	c.mu.Unlock()
+	return same
 }
 
 func (c *Client) runDatagramSession(connectTimeout time.Duration, fakeTCP bool) (bool, *autoProbeResult, error) {
@@ -1099,7 +1076,7 @@ func (c *Client) runDatagramSession(connectTimeout time.Duration, fakeTCP bool) 
 	return c.runDatagramSessionWith(conn0, l, fakeTCP)
 }
 
-func (c *Client) runDatagramSessionWith(conn0 net.Conn, l *Link, fakeTCP bool) (bool, *autoProbeResult, error) {
+func (c *Client) runDatagramSessionWith(conn0 wireConn, l *Link, fakeTCP bool) (bool, *autoProbeResult, error) {
 	c.resWin.Reset()
 	c.clearHops()
 	c.autoFecMin.Store(0)
@@ -1107,27 +1084,13 @@ func (c *Client) runDatagramSessionWith(conn0 net.Conn, l *Link, fakeTCP bool) (
 		c.diag.NewSession()
 		l.SetDiag(c.diag)
 	}
-	conns := []net.Conn{conn0}
-	if nPaths := c.cfg.paths(); !fakeTCP && nPaths > 1 {
-		target := c.currentServer()
-		if ua, ok := conn0.RemoteAddr().(*net.UDPAddr); ok {
-			target = M.SocksaddrFromNet(ua)
-		}
-		for i := 1; i < nPaths; i++ {
-			pc, perr := c.dialer.DialContext(c.ctx, N.NetworkUDP, target)
-			if perr != nil {
-				break
-			}
-			setUDPSocketBuffers(pc)
-			conns = append(conns, pc)
-		}
-		if len(conns) > 1 {
-			l.OpenPaths(len(conns))
-		}
-	}
 
 	sesCtx, sesCancel := context.WithCancel(c.ctx)
 	defer sesCancel()
+
+	now := time.Now()
+	srv := c.currentServer()
+	srvStr := srv.String()
 
 	var rb *ReorderBuffer
 	if c.cfg.Reorder {
@@ -1150,7 +1113,7 @@ func (c *Client) runDatagramSessionWith(conn0 net.Conn, l *Link, fakeTCP bool) (
 			if err != nil {
 				return err
 			}
-			return c.udpWriteLink(conns, l, pl)
+			return c.writeUDPWire(conn0, pl)
 		}, func(win Window, maxWire int) {
 			if err := l.SetWindow(win, maxWire); err != nil {
 				c.logger.Warn("tsubasa: ignore invalid calibrated window: ", err)
@@ -1162,37 +1125,48 @@ func (c *Client) runDatagramSessionWith(conn0 net.Conn, l *Link, fakeTCP bool) (
 			c.calMaxWire = maxWire
 			c.calFakeTCP = fakeTCP
 			c.udpMu.Unlock()
-			if err := c.udpWriteLink(conns, l, l.EncodeShapeCfg(win, maxWire)); err != nil {
+			if err := c.writeUDPWire(conn0, l.EncodeShapeCfg(win, maxWire)); err != nil {
 				c.logger.Debug("tsubasa: send shapecfg: ", err)
 			}
 			c.logger.Info("tsubasa: calibrated window [", win.Lo, ",", win.Hi, "] wire_mtu ", maxWire)
 		})
 	}
 
-	writers := make([]*udpBatchWriter, len(conns))
-	if !fakeTCP {
-		for i, pc := range conns {
-			writers[i] = newUDPBatchWriter(pc)
-		}
+	beganPort := uint16(0)
+	if srv.IsIP() {
+		beganPort = uint16(c.dialAddr(srv.UDPAddr()).Port)
 	}
-
-	now := time.Now().UnixNano()
+	c.mu.Lock()
 	c.udpMu.Lock()
+	c.began = beganPort
+	c.tun = conn0
+	c.udpWire = conn0
 	c.udpLink = l
-	c.udpConns = conns
-	c.udpWriters = writers
+	c.udpConns = []net.Conn{wireNetConn{w: conn0}}
+	c.udpWriters = nil
 	c.udpReorder = rb
 	c.udpCalib = cal
+	c.udpFakeTCP = fakeTCP
+	c.udpSesDone = sesCtx.Done()
+	c.reading = nil
+	c.sessionOf = srvStr
+	c.lastHS = now
+	c.lastRX = now
 	haveCalib, calWin, calMaxWire, calFakeTCP := c.haveCalib, c.calWin, c.calMaxWire, c.calFakeTCP
 	c.udpMu.Unlock()
-	c.udpLastTX.Store(now)
-	c.udpLastRX.Store(now)
+	c.mu.Unlock()
+	if ip, err := c.serverWayOut(srv); err == nil {
+		c.mu.Lock()
+		c.wayOut = ip
+		c.mu.Unlock()
+	}
+	c.udpLastTX.Store(now.UnixNano())
 
 	if haveCalib {
 		adjMaxWire := calibratedMaxWire(calMaxWire, calFakeTCP, fakeTCP)
 		if err := l.SetWindow(calWin, adjMaxWire); err != nil {
 			c.logger.Warn("tsubasa: replay calibrated window: ", err)
-		} else if err := c.udpWriteLink(conns, l, l.EncodeShapeCfg(calWin, adjMaxWire)); err != nil {
+		} else if err := c.writeUDPWire(conn0, l.EncodeShapeCfg(calWin, adjMaxWire)); err != nil {
 			c.logger.Debug("tsubasa: replay shapecfg: ", err)
 		}
 	}
@@ -1208,39 +1182,23 @@ func (c *Client) runDatagramSessionWith(conn0 net.Conn, l *Link, fakeTCP bool) (
 	c.streamsAfterHandshake()
 
 	// Send an initial keepalive / FEC config so the server knows our presence.
-	_ = c.udpWriteLink(conns, l, l.Keepalive())
+	_ = c.writeUDPWire(conn0, l.Keepalive())
 	if c.cfg.FEC.Enabled {
-		_ = c.udpWriteLink(conns, l, l.EncodeFecCfg(c.cfg.FEC.minR(), 0))
+		_ = c.writeUDPWire(conn0, l.EncodeFecCfg(c.cfg.FEC.minR(), 0))
 	}
 
 	var wg sync.WaitGroup
-	errs := make(chan error, len(conns)+1)
-	for pathID, pc := range conns {
-		wg.Add(1)
-		go func(pid int, conn net.Conn) {
-			defer wg.Done()
-			for {
-				err := c.pumpUDPWire(sesCtx, conn, conns, l, rb, cal)
-				if err == nil || sesCtx.Err() != nil {
-					return
-				}
-				if pid == 0 {
-					select {
-					case errs <- err:
-					default:
-					}
-					return
-				}
-				backoff := time.NewTimer(200 * time.Millisecond)
-				select {
-				case <-backoff.C:
-				case <-sesCtx.Done():
-					backoff.Stop()
-					return
-				}
+	errs := make(chan error, 2)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if err := c.pumpUDPWire(sesCtx, rb, cal); err != nil && sesCtx.Err() == nil {
+			select {
+			case errs <- err:
+			default:
 			}
-		}(pathID, pc)
-	}
+		}
+	}()
 
 	if cal != nil {
 		wg.Add(1)
@@ -1254,7 +1212,7 @@ func (c *Client) runDatagramSessionWith(conn0 net.Conn, l *Link, fakeTCP bool) (
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			c.fecLoops(sesCtx, conns, l)
+			c.fecLoops(sesCtx)
 		}()
 	}
 
@@ -1269,8 +1227,36 @@ func (c *Client) runDatagramSessionWith(conn0 net.Conn, l *Link, fakeTCP bool) (
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		c.ackAndPathLoop(sesCtx, conns, l)
+		c.ackAndPathLoop(sesCtx)
 	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		c.exploreLoop(sesCtx)
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		c.keepaliveLoop(sesCtx)
+	}()
+
+	if c.transport != "tcp" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c.watchWayOut(sesCtx)
+		}()
+	}
+
+	if c.cfg.Hop > 0 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c.hopLoop(sesCtx)
+		}()
+	}
 
 	if c.cfg.Autotune > 0 {
 		wg.Add(1)
@@ -1286,7 +1272,7 @@ func (c *Client) runDatagramSessionWith(conn0 net.Conn, l *Link, fakeTCP bool) (
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		res, err := c.keepaliveAndFailoverLoop(sesCtx, conns, l, fakeTCP)
+		res, err := c.keepaliveAndFailoverLoop(sesCtx, fakeTCP)
 		if res != nil {
 			fbMu.Lock()
 			fbRes = res
@@ -1366,18 +1352,26 @@ func (c *Client) runDatagramSessionWith(conn0 net.Conn, l *Link, fakeTCP bool) (
 	case sessionErr = <-errs:
 	}
 	sesCancel()
-	for _, conn := range conns {
-		_ = conn.Close()
-	}
 	wg.Wait()
 
+	c.mu.Lock()
 	c.udpMu.Lock()
+	curWire := c.tun
+	c.tun = nil
+	c.reading = nil
 	c.udpLink = nil
+	c.udpWire = nil
 	c.udpConns = nil
 	c.udpWriters = nil
 	c.udpReorder = nil
 	c.udpCalib = nil
+	c.udpSesDone = nil
 	c.udpMu.Unlock()
+	c.mu.Unlock()
+	if curWire != nil {
+		_ = curWire.Close()
+	}
+	_ = conn0.Close()
 
 	fbMu.Lock()
 	outFB := fbRes
@@ -1414,55 +1408,107 @@ func (c *Client) udpWriteLink(conns []net.Conn, l *Link, sealed []byte) error {
 	return err
 }
 
-func (c *Client) pumpUDPWire(ctx context.Context, conn net.Conn, conns []net.Conn, l *Link, rb *ReorderBuffer, cal *Calibrator) error {
-	stopCancel := context.AfterFunc(ctx, func() { _ = conn.SetReadDeadline(time.Now()) })
-	defer stopCancel()
-
+func (c *Client) pumpUDPWire(ctx context.Context, rb *ReorderBuffer, cal *Calibrator) error {
+	var rbLink uint32
 	rxBuf := make([]byte, 0, maxDatagram)
-	if br := newUDPBatchReader(conn); br != nil {
-		for {
-			n, err := br.readBatch()
-			if err != nil {
-				if ctx.Err() != nil {
-					return nil
-				}
-				return err
-			}
-			now := time.Now()
-			decoded := false
-			for i := 0; i < n; i++ {
-				if c.handleUDPDatagram(&rxBuf, br.packet(i), now, conns, l, rb, cal) {
-					decoded = true
-				}
-			}
-			if decoded {
-				c.udpLastRX.Store(now.UnixNano())
-			}
-		}
-	}
-
 	buf := make([]byte, maxDatagram)
 	for {
-		n, err := conn.Read(buf)
+		if ctx.Err() != nil {
+			return nil
+		}
+		c.mu.Lock()
+		c.udpMu.Lock()
+		tun, l := c.udpWire, c.udpLink
+		c.udpMu.Unlock()
+		if tun == nil || l == nil {
+			c.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(20 * time.Millisecond):
+			}
+			continue
+		}
+		c.reading = l
+		c.mu.Unlock()
+		done := func() {
+			c.mu.Lock()
+			if c.reading == l {
+				c.reading = nil
+			}
+			c.mu.Unlock()
+		}
+		if rb != nil && l.ID() != rbLink {
+			c.udpReorderM.Lock()
+			rb.Reset()
+			c.udpReorderM.Unlock()
+			rbLink = l.ID()
+		}
+		readWait := time.Second
+		if rb != nil {
+			c.udpReorderM.Lock()
+			if rb.Pending() > 0 {
+				readWait = c.cfg.reorderHold()
+			}
+			c.udpReorderM.Unlock()
+		}
+		_ = tun.SetReadDeadline(time.Now().Add(readWait))
+		c.mu.Lock()
+		replaced := c.udpWire != tun
+		c.mu.Unlock()
+		if replaced {
+			done()
+			continue
+		}
+		n, err := tun.Read(buf)
+		now := time.Now()
+		done()
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
 			}
+			if !c.currentWireIs(tun) {
+				c.mu.Lock()
+				c.udpMu.Lock()
+				current := c.udpWire
+				c.udpMu.Unlock()
+				c.mu.Unlock()
+				if current != nil {
+					continue
+				}
+				return err
+			}
+			if isTimeoutErr(err) {
+				if rb != nil {
+					c.udpReorderM.Lock()
+					pkts := rb.Flush(now)
+					c.udpReorderM.Unlock()
+					if len(pkts) > 0 {
+						c.emitInboundPackets(pkts)
+					}
+				}
+				continue
+			}
+			c.logf("tunnel read: %v", err)
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(200 * time.Millisecond):
+			}
+			c.reconnect(false)
+			if !c.currentWireIs(tun) {
+				continue
+			}
 			return err
 		}
-		now := time.Now()
-		if c.handleUDPDatagram(&rxBuf, buf[:n], now, conns, l, rb, cal) {
+		if c.handleUDPDatagram(&rxBuf, buf[:n], now, tun, l, rb, cal) {
 			c.udpLastRX.Store(now.UnixNano())
 		}
 	}
 }
 
-func (c *Client) handleUDPDatagram(rxBuf *[]byte, raw []byte, now time.Time, conns []net.Conn, l *Link, rb *ReorderBuffer, cal *Calibrator) bool {
-	pkt, err := c.unwrapUDP(raw)
-	if err != nil {
-		return false
-	}
-	evs, _, nextBuf, err := l.DecodeOnInto(*rxBuf, pkt, now, c.onStreamRaw)
+func (c *Client) handleUDPDatagram(rxBuf *[]byte, raw []byte, now time.Time, tun wireConn, l *Link, rb *ReorderBuffer, cal *Calibrator) bool {
+	evs, _, nextBuf, err := l.DecodeOnInto(*rxBuf, raw, now, c.onStreamRaw)
 	*rxBuf = nextBuf
 	if err != nil {
 		return false
@@ -1476,11 +1522,15 @@ func (c *Client) handleUDPDatagram(rxBuf *[]byte, raw []byte, now time.Time, con
 				cal.OnProbe(ev.Gen, ev.ProbeSize)
 			}
 		case EventProbeReq:
-			for _, spec := range ev.Specs {
-				for i := 0; i < int(spec.Count); i++ {
-					if p, perr := l.EncodeProbe(ev.Gen, int(spec.Size)); perr == nil {
-						_ = c.udpWriteLink(conns, l, p)
-					}
+			respondProbeReq(l, ev.Gen, ev.Specs, func(w []byte) error {
+				return c.writeUDPWire(tun, w)
+			})
+		case EventKeepalive:
+		case EventPorts:
+			if l != nil && ev.Ports != nil {
+				c.exp.heard(l, ev.Ports)
+				if srv := c.currentServer(); srv.IsIP() {
+					c.learnPorts(srv.UDPAddr(), ev.Ports)
 				}
 			}
 		case EventShapeCfg:
@@ -1494,7 +1544,7 @@ func (c *Client) handleUDPDatagram(rxBuf *[]byte, raw []byte, now time.Time, con
 			c.recordHopStatus(ev.Status)
 		case EventNack:
 			for _, w := range l.AnswerNack(ev.Nacks) {
-				_ = c.udpWriteLink(conns, l, w)
+				_ = c.writeUDPWire(tun, w)
 			}
 		case EventStream:
 			c.onStream(ev)
@@ -1550,49 +1600,101 @@ func (c *Client) emitInboundPackets(pkts [][]byte) {
 	_ = c.handler.WriteInboundBuffers(buffers)
 }
 
-func (c *Client) fecLoops(ctx context.Context, conns []net.Conn, l *Link) {
+func (c *Client) fecLoops(ctx context.Context) {
 	flushT := time.NewTicker(c.cfg.FEC.flushInterval())
-	adaptT := time.NewTicker(c.cfg.FEC.adaptInterval())
+	adaptT := time.NewTimer(jittered(c.cfg.FEC.adaptInterval()))
 	defer flushT.Stop()
 	defer adaptT.Stop()
 
-	var harqT *time.Ticker
-	var harqC <-chan time.Time
-	if c.cfg.FEC.HARQ {
-		harqT = time.NewTicker(harqScanInterval)
-		harqC = harqT.C
-		defer harqT.Stop()
-	}
+	var reported fecReported
+	var fecLog fecAdaptLog
+	var rest calm
+	var announced *Link
+	var asked fecAsk
 
+	least := func() (int, bool) {
+		if am := int(c.autoFecMin.Load()); am > 0 {
+			return am, true
+		}
+		return c.cfg.FEC.minR(), false
+	}
+	ask := func(l *Link, tun wireConn) {
+		minR, floor := least()
+		w, r, loss, symbols, k := c.cfg.FEC.ask(l, &rest, minR, floor)
+		if len(w) > 0 {
+			_ = c.writeUDPWire(tun, w)
+		}
+		if r < 0 {
+			return
+		}
+		asked = fecAsk{
+			l:    l,
+			of:   c.currentServer().String(),
+			rest: r == 0,
+			wide: rest.level == calmWide && !floor,
+			r:    r,
+			loss: loss,
+		}
+		fecLog.report(c.cfg, l, "client", loss, symbols, k, r)
+	}
+	greet := func(l *Link, tun wireConn) {
+		if l == announced {
+			return
+		}
+		announced = l
+		if asked.l != nil && asked.of == c.currentServer().String() {
+			_ = c.writeUDPWire(tun, asked.again(l, c.cfg.FEC.minR()))
+			asked.l = l
+			adaptT.Reset(jittered(c.cfg.FEC.adaptInterval()))
+			return
+		}
+		rest = calm{}
+		asked = fecAsk{}
+		if c.cfg.FEC.HARQ {
+			_ = c.writeUDPWire(tun, l.EncodeFecKeep(c.cfg.FEC.minR(), false))
+		}
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-flushT.C:
+			tun, l := c.currentTun()
+			if tun == nil || l == nil {
+				continue
+			}
 			for _, w := range l.Flush() {
-				_ = c.udpWriteLink(conns, l, w)
+				if err := c.writeUDPWire(tun, w); err != nil {
+					break
+				}
+			}
+			greet(l, tun)
+			if c.cfg.FEC.stirred(l, &rest) {
+				ask(l, tun)
+			}
+			for _, w := range l.NackScan() {
+				if err := c.writeUDPWire(tun, w); err != nil {
+					break
+				}
 			}
 		case <-adaptT.C:
-			loss, symbols := l.InboundLossSample()
-			k := int(l.PeerGenerationSize() + 0.5)
-			minR := c.cfg.FEC.minR()
-			if am := int(c.autoFecMin.Load()); am > 0 {
-				minR = am
+			adaptT.Reset(jittered(c.cfg.FEC.adaptInterval()))
+			tun, l := c.currentTun()
+			if tun == nil || l == nil {
+				continue
 			}
-			r := c.cfg.FEC.redundancyFor(loss, symbols, k, minR)
-			ppm := int(loss * 1_000_000)
-			_ = c.udpWriteLink(conns, l, l.EncodeFecCfg(r, ppm))
-		case <-harqC:
-			for _, w := range l.NackScan() {
-				_ = c.udpWriteLink(conns, l, w)
+			greet(l, tun)
+			if !reported.due(l) {
+				continue
 			}
+			ask(l, tun)
 		}
 	}
 }
 
-func (c *Client) ackAndPathLoop(ctx context.Context, conns []net.Conn, l *Link) {
+func (c *Client) ackAndPathLoop(ctx context.Context) {
 	ticks := 0
-	every := max(int(pathAckInterval/pathTick), 1)
+	every := max(c.cfg.ackTicks(), 1)
 	t := time.NewTicker(pathTick)
 	defer t.Stop()
 	for {
@@ -1600,21 +1702,25 @@ func (c *Client) ackAndPathLoop(ctx context.Context, conns []net.Conn, l *Link) 
 		case <-ctx.Done():
 			return
 		case <-t.C:
+			tun, l := c.currentTun()
+			if tun == nil || l == nil {
+				continue
+			}
 			ticks++
 			for _, w := range l.PathProbes() {
-				_ = c.udpWriteLink(conns, l, w)
+				_ = c.writeUDPWire(tun, w)
 			}
 			if ticks >= every && l.Received() {
 				ticks = 0
 				for _, w := range l.EncodeAcks() {
-					_ = c.udpWriteLink(conns, l, w)
+					_ = c.writeUDPWire(tun, w)
 				}
 			}
 		}
 	}
 }
 
-func (c *Client) keepaliveAndFailoverLoop(ctx context.Context, conns []net.Conn, l *Link, fakeTCP bool) (*autoProbeResult, error) {
+func (c *Client) keepaliveAndFailoverLoop(ctx context.Context, fakeTCP bool) (*autoProbeResult, error) {
 	checkEvery := min(c.keepalive, time.Second)
 	var aw *autoWire
 	isFakeAuto := c.transport == "faketcp-auto"
@@ -1629,14 +1735,13 @@ func (c *Client) keepaliveAndFailoverLoop(ctx context.Context, conns []net.Conn,
 	}
 	t := time.NewTicker(checkEvery)
 	defer t.Stop()
-	lastKA := time.Now()
 	lastSample := time.Now()
 	failover := c.cfg.failover()
 
 	var probeMu sync.Mutex
 	var probeCancel context.CancelFunc
 	var probeSC *StreamConn
-	var probeConn net.Conn
+	var probeConn wireConn
 	var probeLink *Link
 	var probeWg sync.WaitGroup
 	stopProbe := func() {
@@ -1667,12 +1772,12 @@ func (c *Client) keepaliveAndFailoverLoop(ctx context.Context, conns []net.Conn,
 		case <-ctx.Done():
 			return nil, nil
 		case now := <-t.C:
+			tun, l := c.currentTun()
+			if tun == nil || l == nil {
+				continue
+			}
 			lastTX := time.Unix(0, c.udpLastTX.Load())
 			lastRX := time.Unix(0, c.udpLastRX.Load())
-			if now.Sub(lastKA) >= c.keepalive {
-				lastKA = now
-				_ = c.udpWriteLink(conns, l, l.Keepalive())
-			}
 			loss, symbols := l.InboundLossSample()
 			if now.Sub(lastSample) >= residualSampleInterval {
 				lastSample = now
@@ -1759,8 +1864,25 @@ func (c *Client) keepaliveAndFailoverLoop(ctx context.Context, conns []net.Conn,
 					stopProbe()
 				}
 			}
-			if (aw == nil || aw.st != wireProbing) && lastTX.After(lastRX) && now.Sub(lastRX) >= failover && now.Sub(lastTX) < failover {
-				return nil, errors.New("tsubasa: inbound silence timeout, reconnecting")
+			if aw == nil || aw.st != wireProbing {
+				if !lastRX.IsZero() {
+					sinceRX := now.Sub(lastRX)
+					sinceTX := now.Sub(lastTX)
+					if sinceRX > failover/2 && !lastTX.IsZero() && sinceTX < failover {
+						_ = c.writeUDPWire(tun, l.Keepalive())
+					}
+					if sinceRX >= failover && !lastTX.IsZero() && sinceTX < failover {
+						rotate := len(c.servers) > 1
+						action := "reconnecting"
+						if rotate {
+							action = "failing over"
+						}
+						if c.logger != nil {
+							c.logger.Info("tsubasa: path ", c.currentServer(), " silent ", sinceRX.Round(time.Millisecond), " while active (last sent ", sinceTX.Round(time.Millisecond), " ago), ", action)
+						}
+						c.reconnect(rotate)
+					}
+				}
 			}
 		}
 	}
@@ -1795,6 +1917,38 @@ func (c *Client) dialTCPHandshake(ctx context.Context) (*StreamConn, *Link, erro
 		stopCancel()
 		_ = rawConn.Close()
 		return nil, nil, ferr
+	}
+	if c.cfg.lookTLS() {
+		if c.cfg.LookName == "" {
+			return fail(errors.New("tsubasa: the look needs a server name to ask for (LookName)"))
+		}
+		tmpl, tmplErr := mimic.ChromeTLS()
+		if tmplErr != nil {
+			return fail(tmplErr)
+		}
+		if deadline, ok := dialCtx.Deadline(); ok {
+			_ = rawConn.SetDeadline(deadline)
+		}
+		tc, sess, hsErr := mimic.TLSClientHandshake(rawConn, tmpl, c.cfg.PSK, c.cfg.LookName)
+		if hsErr != nil {
+			return fail(hsErr)
+		}
+		rawConn = tc
+		streamSC := NewStreamConn(rawConn, maxDatagram)
+		streamLink, linkErr := NewLink(sess, Window{}, MaxUDPPayload, PolicyAuto)
+		if linkErr != nil {
+			return fail(linkErr)
+		}
+		streamLink.SetLossless()
+		if !stopCancel() {
+			_ = rawConn.Close()
+			return nil, nil, ctx.Err()
+		}
+		if err := rawConn.SetDeadline(time.Time{}); err != nil {
+			_ = rawConn.Close()
+			return nil, nil, err
+		}
+		return streamSC, streamLink, nil
 	}
 	if c.tlsConfig != nil {
 		tlsConn, tlsErr := tls.ClientHandshake(dialCtx, rawConn, c.tlsConfig)
@@ -1880,11 +2034,11 @@ func (c *Client) dialTCPHandshake(ctx context.Context) (*StreamConn, *Link, erro
 	return sc, l, nil
 }
 
-func (c *Client) runTCPSession() (bool, net.Conn, *Link, error) {
+func (c *Client) runTCPSession() (bool, wireConn, *Link, error) {
 	return c.runTCPSessionWith(nil, nil)
 }
 
-func (c *Client) runTCPSessionWith(sc *StreamConn, l *Link) (bool, net.Conn, *Link, error) {
+func (c *Client) runTCPSessionWith(sc *StreamConn, l *Link) (bool, wireConn, *Link, error) {
 	if sc == nil || l == nil {
 		var err error
 		sc, l, err = c.dialTCPHandshake(c.ctx)
@@ -1894,6 +2048,17 @@ func (c *Client) runTCPSessionWith(sc *StreamConn, l *Link) (bool, net.Conn, *Li
 	}
 
 	c.clearHops()
+	now := time.Now()
+	c.mu.Lock()
+	c.lastHS = now
+	c.lastRX = now
+	c.mu.Unlock()
+	srv := c.currentServer()
+	if ip, err := c.serverWayOut(srv); err == nil {
+		c.mu.Lock()
+		c.wayOut = ip
+		c.mu.Unlock()
+	}
 	c.tcpMu.Lock()
 	c.tcpConn = sc
 	c.tcpLink = l
@@ -1912,7 +2077,7 @@ func (c *Client) runTCPSessionWith(sc *StreamConn, l *Link) (bool, net.Conn, *Li
 	})
 	var bgWg sync.WaitGroup
 	var promoMu sync.Mutex
-	var promoConn net.Conn
+	var promoConn wireConn
 	var promoLink *Link
 
 	if c.reportInterval > 0 {
@@ -1920,6 +2085,20 @@ func (c *Client) runTCPSessionWith(sc *StreamConn, l *Link) (bool, net.Conn, *Li
 		go func() {
 			defer bgWg.Done()
 			c.statusReportLoop(sesCtx)
+		}()
+	}
+	if len(c.servers) > 0 {
+		bgWg.Add(1)
+		go func() {
+			defer bgWg.Done()
+			c.watchWayOut(sesCtx)
+		}()
+	}
+	if c.cfg.Hop > 0 {
+		bgWg.Add(1)
+		go func() {
+			defer bgWg.Done()
+			c.hopLoop(sesCtx)
 		}()
 	}
 	if c.transport == "auto" && c.autoUDPProbeMin > 0 {
@@ -1997,6 +2176,24 @@ func (c *Client) runTCPSessionWith(sc *StreamConn, l *Link) (bool, net.Conn, *Li
 				pkts = append(pkts, ev.Data)
 			case EventStatus:
 				c.recordHopStatus(ev.Status)
+			case EventStream:
+				c.onStream(ev)
+			case EventNack:
+				for _, w := range l.AnswerNack(ev.Nacks) {
+					_ = sc.WriteMsg(w)
+				}
+			case EventShapeCfg:
+				if err := l.SetWindow(ev.Win, ev.MaxWire); err != nil {
+					c.logger.Debug("tsubasa: ignore shapecfg: ", err)
+				}
+			case EventFecCfg:
+				l.SetRedundancy(ev.Redundancy)
+				l.SetEgressLoss(ev.LossPPM)
+			case EventProbeReq:
+				respondProbeReq(l, ev.Gen, ev.Specs, func(w []byte) error {
+					return sc.WriteMsg(w)
+				})
+			case EventKeepalive:
 			}
 		}
 		if len(pkts) > 0 {
@@ -2022,61 +2219,18 @@ func (c *Client) WritePacketBuffers(packetBuffers []*buf.Buffer) error {
 	defer buf.ReleaseMulti(packetBuffers)
 	if len(packetBuffers) > 0 {
 		c.touchDataActivity()
+		c.mu.Lock()
+		c.lastTX = time.Now()
+		c.mu.Unlock()
 	}
 
+	c.mu.Lock()
 	c.udpMu.Lock()
 	ul := c.udpLink
-	conns := c.udpConns
-	writers := c.udpWriters
+	tun := c.udpWire
 	c.udpMu.Unlock()
-	if ul != nil && len(conns) > 0 {
-		if !c.cfg.CC && len(packetBuffers) > 1 && len(writers) > 0 && writers[0] != nil {
-			var wires [][]byte
-			var paths []int
-			for _, pb := range packetBuffers {
-				ws, err := ul.Encode(pb.Bytes())
-				if err != nil {
-					continue
-				}
-				for _, w := range ws {
-					idx := 0
-					if len(conns) > 1 && len(w) >= 12 {
-						meta := ParseCounter(binary.BigEndian.Uint64(w[4:12]))
-						if int(meta.Path) < len(conns) {
-							idx = int(meta.Path)
-						}
-					}
-					wires = append(wires, c.wrapUDP(w))
-					paths = append(paths, idx)
-				}
-			}
-			if len(wires) > 0 {
-				c.udpLastTX.Store(time.Now().UnixNano())
-				start := 0
-				for start < len(wires) {
-					pIdx := paths[start]
-					end := start + 1
-					for end < len(wires) && paths[end] == pIdx {
-						end++
-					}
-					batch := wires[start:end]
-					if pIdx < len(writers) && writers[pIdx] != nil {
-						if err := writers[pIdx].writeBatch(batch, nil, false); err != nil {
-							return err
-						}
-					} else {
-						conn := conns[pIdx]
-						for _, w := range batch {
-							if _, err := conn.Write(w); err != nil {
-								return err
-							}
-						}
-					}
-					start = end
-				}
-			}
-			return nil
-		}
+	c.mu.Unlock()
+	if ul != nil && tun != nil {
 		for _, pb := range packetBuffers {
 			wires, err := ul.Encode(pb.Bytes())
 			if err != nil {
@@ -2092,7 +2246,7 @@ func (c *Client) WritePacketBuffers(packetBuffers []*buf.Buffer) error {
 						continue
 					}
 				}
-				if err := c.udpWriteLink(conns, ul, w); err != nil {
+				if err := c.writeUDPWire(tun, w); err != nil {
 					return err
 				}
 			}
@@ -2142,9 +2296,29 @@ const udpStreamPrefix = "udp:"
 
 var ErrNoStreams = errors.New("tsubasa: server does not support streams")
 
+// ErrOldStreams is the ErrNoStreams of a server of 1.0.0-rc.2: it takes that
+// release's streams, whose packets are not the ones this build reads.
+var ErrOldStreams = fmt.Errorf("%w this build reads: it is 1.0.0-rc.2 to rc.2.5, and both ends need 1.0.0-rc.3 or later", ErrNoStreams)
+
+// noStreams is why the current session carries no streams.
+func (c *Client) noStreams() error {
+	c.udpMu.Lock()
+	l := c.udpLink
+	c.udpMu.Unlock()
+	if l == nil {
+		c.tcpMu.Lock()
+		l = c.tcpLink
+		c.tcpMu.Unlock()
+	}
+	if l != nil && l.PeerAnnounced(CapOldStream) && !l.Has(CapStream) {
+		return ErrOldStreams
+	}
+	return ErrNoStreams
+}
+
 func (c *Client) OpenStream(addr string) (net.Conn, error) {
 	if !c.StreamsAvailable() {
-		return nil, ErrNoStreams
+		return nil, c.noStreams()
 	}
 	cs := c.streamConn()
 	if cs == nil {
@@ -2159,7 +2333,7 @@ func (c *Client) OpenStream(addr string) (net.Conn, error) {
 
 func (c *Client) OpenUDP(addr string) (*rstream.Stream, error) {
 	if !c.DatagramsAvailable() {
-		return nil, ErrNoStreams
+		return nil, c.noStreams()
 	}
 	cs := c.streamConn()
 	if cs == nil {
@@ -2173,17 +2347,31 @@ func (c *Client) OpenUDP(addr string) (*rstream.Stream, error) {
 }
 
 func (c *Client) streamConn() *rstream.Conn {
+	server := c.currentServer().String()
 	c.streamMu.Lock()
 	defer c.streamMu.Unlock()
 	if c.streams != nil {
 		select {
 		case <-c.streams.Done():
-			c.streams.Wait()
-			c.saveStreamResumeLocked(c.streams)
+			old := c.streams
 			c.streams = nil
 			c.streamRef.Store(nil)
+			c.streamMu.Unlock()
+			old.Wait()
+			c.streamMu.Lock()
+			c.saveStreamResumeLocked(old)
 		default:
-			return c.streams
+			if c.streamServer == server {
+				return c.streams
+			}
+			old := c.streams
+			c.streams = nil
+			c.streamRef.Store(nil)
+			c.streamMu.Unlock()
+			old.Close()
+			old.Wait()
+			c.streamMu.Lock()
+			c.saveStreamResumeLocked(old)
 		}
 	}
 	var tb [4]byte
@@ -2196,6 +2384,9 @@ func (c *Client) streamConn() *rstream.Conn {
 	c.udpMu.Lock()
 	if c.udpLink != nil {
 		initRTT = c.udpLink.MinRTT()
+		if initRTT == 0 {
+			initRTT = c.udpLink.HandshakeRTT()
+		}
 		linkLoss = c.udpLink.Loss()
 	}
 	c.udpMu.Unlock()
@@ -2213,19 +2404,25 @@ func (c *Client) streamConn() *rstream.Conn {
 		resumeCopy = &rstream.Resume{Seen: linkLoss}
 	}
 	conn := rstream.New(rstream.Config{
-		Client:      true,
-		Send:        func(p []byte) error { return c.sendStream(token, p) },
-		SendBatch:   func(pkts [][]byte) error { return c.sendStreamBatch(token, pkts) },
-		MaxPacket:   c.maxStreamPacket,
-		InitialRTT:  initRTT,
-		Resume:      resumeCopy,
-		IdleTimeout: streamIdle,
-		Keepalive:   streamKeepalive,
-		TailRepair:  !c.cfg.NoTailRepair,
-		Logf:        c.logf,
+		Client:       true,
+		Send:         func(p []byte) error { return c.sendStream(token, p) },
+		SendBatch:    func(pkts [][]byte) error { return c.sendStreamBatch(token, pkts) },
+		MaxPacket:    c.maxStreamPacket,
+		InitialRTT:   initRTT,
+		Resume:       resumeCopy,
+		Reserve:      c.streamReserve(),
+		Arrived:      c.arrived,
+		IdleTimeout:  streamIdle,
+		Keepalive:    streamKeepalive,
+		TailRepair:   !c.cfg.NoTailRepair,
+		StreamWindow: c.cfg.StreamWindow,
+		ConnWindow:   c.cfg.ConnWindow,
+		SendBuffer:   c.cfg.StreamSendBuffer,
+		Logf:         c.logf,
 	})
 	c.streams = conn
 	c.streamTk = token
+	c.streamServer = server
 	c.streamRef.Store(&clientStreamRef{conn: conn, token: token})
 	traceStream(c.logger, "client "+c.currentServer().String(), conn)
 	return conn
@@ -2262,35 +2459,60 @@ func (c *Client) maxStreamPacket() int {
 	return l.MaxStreamPayload()
 }
 
-func (c *Client) sendStream(token uint32, p []byte) error {
+// streamReserve paces stream packets under MaxRate, when set.
+func (c *Client) streamReserve() func(n int) time.Time {
+	rate := c.cfg.MaxRate
+	if rate <= 0 {
+		return nil
+	}
+	c.rateOnce.Do(func() {
+		c.rateLine = &rateLine{rate: float64(rate) / 8}
+	})
+	line := c.rateLine
+	return func(n int) time.Time {
+		c.udpMu.Lock()
+		l := c.udpLink
+		c.udpMu.Unlock()
+		if l != nil {
+			n += l.StreamOverhead()
+		}
+		return line.take(n)
+	}
+}
+
+// arrived is how much of what the peer sent has been counted on the tunnel.
+func (c *Client) arrived() (uint64, uint64) {
 	c.udpMu.Lock()
 	l := c.udpLink
-	conns := c.udpConns
 	c.udpMu.Unlock()
-	if l == nil || len(conns) == 0 {
+	if l == nil {
+		return 0, 0
+	}
+	return l.Arrived()
+}
+
+func (c *Client) sendStream(token uint32, p []byte) error {
+	c.mu.Lock()
+	c.udpMu.Lock()
+	tun, l := c.udpWire, c.udpLink
+	c.udpMu.Unlock()
+	c.mu.Unlock()
+	if l == nil || tun == nil {
 		return ErrNoStreams
 	}
-	headroom := 0
-	if c.obf != nil {
-		headroom = ObfsOverhead
-	}
-	bp := c.txBufPool.Get().(*[]byte)
-	wire, path, err := l.EncodeStreamInto(*bp, headroom, token, p)
+	wire, err := l.EncodeStream(token, p)
 	if err != nil {
-		c.txBufPool.Put(bp)
 		return err
 	}
-	*bp = wire[:0]
-	if c.obf != nil {
-		wire = c.obf.WrapInPlace(wire)
-	}
-	idx := 0
-	if int(path) < len(conns) {
-		idx = int(path)
-	}
+	c.mu.Lock()
+	c.lastTX = time.Now()
+	c.mu.Unlock()
 	c.udpLastTX.Store(time.Now().UnixNano())
-	_, err = conns[idx].Write(wire)
-	c.txBufPool.Put(bp)
+	if bw, ok := tun.(bareWire); ok {
+		_, err = bw.writeBare(wire)
+		return err
+	}
+	_, err = tun.Write(wire)
 	return err
 }
 
@@ -2298,96 +2520,42 @@ func (c *Client) sendStreamBatch(token uint32, pkts [][]byte) error {
 	if len(pkts) == 0 {
 		return nil
 	}
+	c.mu.Lock()
 	c.udpMu.Lock()
-	l := c.udpLink
-	conns := c.udpConns
-	writers := c.udpWriters
+	tun, l := c.udpWire, c.udpLink
 	c.udpMu.Unlock()
-	if l == nil || len(conns) == 0 {
+	c.mu.Unlock()
+	if l == nil || tun == nil {
 		return ErrNoStreams
 	}
-	headroom := 0
-	if c.obf != nil {
-		headroom = ObfsOverhead
-	}
-	sp := c.txSlabPool.Get().(*[]byte)
-	slab := *sp
-	est := len(pkts) * 1600
-	if cap(slab) < est {
-		slab = make([]byte, est)
-	} else {
-		slab = slab[:cap(slab)]
-	}
-	wires := make([][]byte, 0, len(pkts))
-	paths := make([]int, 0, len(pkts))
-	off := 0
 	var firstErr error
+	bw, hasBare := tun.(bareWire)
 	for _, p := range pkts {
-		var dst []byte
-		rem := len(slab) - off
-		usedSlab := rem >= headroom+len(p)+128
-		if usedSlab {
-			dst = slab[off:off]
-		}
-		w, path, err := l.EncodeStreamInto(dst, headroom, token, p)
+		wire, err := l.EncodeStream(token, p)
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}
 			continue
 		}
-		if usedSlab && len(w) > 0 && &w[0] == &slab[off] {
-			off += len(w)
-		}
-		if c.obf != nil {
-			w = c.obf.WrapInPlace(w)
-		}
-		idx := 0
-		if int(path) < len(conns) {
-			idx = int(path)
-		}
-		wires = append(wires, w)
-		paths = append(paths, idx)
-	}
-	if len(wires) == 0 {
-		*sp = slab[:0]
-		c.txSlabPool.Put(sp)
-		return firstErr
-	}
-	c.udpLastTX.Store(time.Now().UnixNano())
-	start := 0
-	for start < len(wires) {
-		pIdx := paths[start]
-		end := start + 1
-		for end < len(wires) && paths[end] == pIdx {
-			end++
-		}
-		batch := wires[start:end]
-		if pIdx < len(writers) && writers[pIdx] != nil {
-			segment := true
-			if ref := c.streamRef.Load(); ref != nil && ref.conn != nil {
-				segment = ref.conn.PacketLoss() < segmentMaxLoss
+		c.mu.Lock()
+		c.lastTX = time.Now()
+		c.mu.Unlock()
+		c.udpLastTX.Store(time.Now().UnixNano())
+		if hasBare {
+			if _, err := bw.writeBare(wire); err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				break
 			}
-			err := writers[pIdx].writeBatch(batch, nil, segment)
-			if rerr := writers[pIdx].takeRefusal(); rerr != nil && c.logger != nil {
-				c.logger.Debug("tsubasa: UDP GSO refused (", rerr, "), falling back to sendmmsg")
-			}
-			if err != nil && firstErr == nil {
+		} else if _, err := tun.Write(wire); err != nil {
+			if firstErr == nil {
 				firstErr = err
 			}
-		} else {
-			conn := conns[pIdx]
-			for _, w := range batch {
-				if _, err := conn.Write(w); err != nil && firstErr == nil {
-					firstErr = err
-					break
-				}
-			}
+			break
 		}
-		start = end
 	}
-	*sp = slab[:0]
-	c.txSlabPool.Put(sp)
 	return firstErr
 }
 
@@ -2396,16 +2564,22 @@ func (c *Client) onStream(ev Event) {
 }
 
 func (c *Client) onStreamRaw(token uint32, data []byte) {
+	if bare, ok := c.handler.(barePort); ok {
+		bare.bareIn(token, data)
+		return
+	}
 	if ref := c.streamRef.Load(); ref != nil && ref.token == token {
 		ref.conn.Receive(data)
 	}
 }
 
 func (c *Client) streamsAfterHandshake() {
+	server := c.currentServer().String()
 	ok := c.StreamsAvailable()
 	c.streamMu.Lock()
 	cs := c.streams
-	if cs != nil && !ok {
+	same := c.streamServer == server
+	if cs != nil && (!ok || !same) {
 		c.streams = nil
 		c.streamRef.Store(nil)
 	}
@@ -2413,7 +2587,7 @@ func (c *Client) streamsAfterHandshake() {
 	if cs == nil {
 		return
 	}
-	if !ok {
+	if !ok || !same {
 		cs.Close()
 		cs.Wait()
 		c.streamMu.Lock()
@@ -2428,6 +2602,7 @@ func (c *Client) closeStreams() {
 	c.streamMu.Lock()
 	cs := c.streams
 	c.streams = nil
+	c.streamServer = ""
 	c.streamRef.Store(nil)
 	c.streamMu.Unlock()
 	if cs != nil {

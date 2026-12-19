@@ -1,10 +1,17 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 package rstream
 
 import "sync"
 
+// byteQueue is a FIFO of bytes kept in fixed-size chunks. A slice that is
+// appended at the back and cut at the front copies everything still in it
+// whenever it outgrows its array: for a send buffer of megabytes, several
+// bytes copied for every byte written. Here a byte is copied in and copied
+// out, once each.
 type byteQueue struct {
-	chunks [][]byte
-	head   int
+	chunks [][]byte // each queueChunk long but the last, which fills up
+	head   int      // bytes of chunks[0] already taken
 	n      int
 }
 
@@ -31,6 +38,7 @@ func (q *byteQueue) push(p []byte) {
 	}
 }
 
+// appendAt appends n bytes starting off bytes from the front to dst.
 func (q *byteQueue) appendAt(dst []byte, off, n int) []byte {
 	off += q.head
 	for _, c := range q.chunks {
@@ -49,6 +57,7 @@ func (q *byteQueue) appendAt(dst []byte, off, n int) []byte {
 	return dst
 }
 
+// discard drops n bytes from the front.
 func (q *byteQueue) discard(n int) {
 	if n > q.n {
 		n = q.n
@@ -73,6 +82,7 @@ func (q *byteQueue) discard(n int) {
 	}
 }
 
+// read moves up to len(p) bytes from the front into p.
 func (q *byteQueue) read(p []byte) int {
 	m := min(len(p), q.n)
 	q.appendAt(p[:0], 0, m)
@@ -80,6 +90,7 @@ func (q *byteQueue) read(p []byte) int {
 	return m
 }
 
+// reset empties the queue, its chunks going back to the pool.
 func (q *byteQueue) reset() {
 	for _, c := range q.chunks {
 		c = c[:0]

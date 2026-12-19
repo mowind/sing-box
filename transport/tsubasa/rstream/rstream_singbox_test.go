@@ -11,6 +11,9 @@ import (
 	"time"
 )
 
+// sing-box-specific tests: Wait, StreamsOpen, ResetReceived and the
+// receiver-side additions on top of the upstream rc.3 suite.
+
 func newPair(t *testing.T, dropRate float64, tailRepair bool) (cli, srv *Conn) {
 	t.Helper()
 	rng := rand.New(rand.NewSource(99))
@@ -58,6 +61,32 @@ func newPair(t *testing.T, dropRate float64, tailRepair bool) (cli, srv *Conn) {
 		srv.Wait()
 	})
 	return cli, srv
+}
+
+func TestConnWaitAndStreamsOpen(t *testing.T) {
+	c := New(Config{
+		Client:     true,
+		Send:       func([]byte) error { return nil },
+		MaxPacket:  func() int { return 1200 },
+		InitialRTT: 10 * time.Millisecond,
+	})
+	if _, err := c.Open("wait.test:443"); err != nil {
+		t.Fatal(err)
+	}
+	if n := c.StreamsOpen(); n != 1 {
+		t.Fatalf("StreamsOpen = %d, want 1", n)
+	}
+	c.Close()
+	done := make(chan struct{})
+	go func() {
+		c.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Wait did not return after Close")
+	}
 }
 
 func TestStreamBidirectionalHalfCloseAndReset(t *testing.T) {
@@ -137,6 +166,9 @@ func TestStreamBidirectionalHalfCloseAndReset(t *testing.T) {
 	if _, err := s2.Read(buf); err == nil {
 		t.Fatal("expected error reading from reset stream")
 	}
+	if !s2.ResetReceived() {
+		t.Fatal("expected ResetReceived to report the peer reset")
+	}
 	s2.Close()
 	if err := <-srvReset; err != nil {
 		t.Fatal(err)
@@ -170,9 +202,15 @@ func TestStreamDatagramsAndTooLarge(t *testing.T) {
 	}
 	defer st.Close()
 
-	// Oversized datagram returns ErrDatagramTooLarge.
+	// Oversized datagram returns ErrDatagramTooLarge and is counted dropped.
 	if err := st.SendDatagram(make([]byte, 4096)); !errors.Is(err, ErrDatagramTooLarge) {
 		t.Fatalf("expected ErrDatagramTooLarge, got %v", err)
+	}
+	cli.mu.Lock()
+	dropped := cli.dgDropped
+	cli.mu.Unlock()
+	if dropped != 1 {
+		t.Fatalf("dgDropped = %d, want 1", dropped)
 	}
 
 	if err := st.SendDatagram([]byte("dns-query")); err != nil {
@@ -196,7 +234,7 @@ func TestResumeLossOnlyPriming(t *testing.T) {
 		Resume: &Resume{Seen: 0.16},
 	})
 	if c.PacketLoss() < 0.15 || c.PacketLoss() > 0.17 {
-		t.Fatalf("expected lossEWMA primed to ~0.16, got %v", c.PacketLoss())
+		t.Fatalf("expected loss primed to ~0.16, got %v", c.PacketLoss())
 	}
 	if c.cr.state != crOff {
 		t.Fatalf("expected careful resume state crOff when Bandwidth==0, got %v", c.cr.state)
@@ -211,7 +249,7 @@ func TestMaxDataDropRecoveryOnLossyLink(t *testing.T) {
 	sendTo := func(target **Conn, interceptMaxData bool) func([]byte) error {
 		return func(p []byte) error {
 			if interceptMaxData {
-				if _, frames, err := parsePacket(p); err == nil {
+				if _, _, frames, err := parsePacket(p); err == nil {
 					hasMaxData := false
 					for _, f := range frames {
 						if f.typ == fMaxData {
@@ -225,7 +263,7 @@ func TestMaxDataDropRecoveryOnLossyLink(t *testing.T) {
 						droppedMaxData = true
 						dropMu.Unlock()
 						if first {
-							// Drop the very first fMaxData packet to verify probe/copy recovery.
+							// Drop the very first fMaxData packet: rc.3 rebuilds it from repairs.
 							return nil
 						}
 					}

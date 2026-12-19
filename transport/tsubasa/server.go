@@ -13,7 +13,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/sagernet/sing-box/transport/tsubasa/mimic"
 	"github.com/sagernet/sing-box/transport/tsubasa/rstream"
+	"github.com/sagernet/sing-box/transport/tsubasa/sitestack"
 	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/logger"
@@ -25,7 +27,11 @@ const (
 	maxPeers      = maxClients + 1
 	maxInnerAddrs = 64
 	trialBudget   = 100 * time.Millisecond
+	replacedGrace = 2 * time.Second
+	pathLogEvery  = 10 * time.Second
 )
+
+var pathLogTicks = int(pathLogEvery / pathTick)
 
 type ServerHandler interface {
 	WriteInboundBuffers(packetBuffers []*buf.Buffer) error
@@ -36,17 +42,31 @@ type ServerHandler interface {
 }
 
 type ServerOptions struct {
-	Context context.Context
-	Logger  logger.ContextLogger
-	Config  Config
-	Handler ServerHandler
+	Context  context.Context
+	Logger   logger.ContextLogger
+	Config   Config
+	Handler  ServerHandler
+	Upstream func(ctx context.Context, sid uint32) (serverUpstream, error)
 }
+
+// serverUpstream is the application side of a server session: what the
+// server forwards decoded payloads to, and where it reads replies from.
+type serverUpstream interface {
+	WriteApp([]byte) error
+	ReadApp() ([]byte, error)
+	Close() error
+}
+
+// PacketWire is one packet transport the server can listen on: a UDP
+// connection or socket set, a fake-TCP listener, or a bare carried wire.
+// ServeWires takes any number of them in one call.
+type PacketWire = packetWire
 
 type serverKey struct {
 	name    string
 	allowed []netip.Prefix
 	refuse  string
-	obf     *Obfuscator
+	obf     wireShaper
 }
 
 type eventLog struct {
@@ -70,9 +90,9 @@ func (e *eventLog) count(now time.Time) (uint64, bool) {
 
 func (sk *serverKey) who() string {
 	if sk.name == "" {
-		return "shared"
+		return "the shared key"
 	}
-	return sk.name
+	return fmt.Sprintf("peer %q", sk.name)
 }
 
 type trialGate struct {
@@ -107,12 +127,18 @@ func (g *trialGate) refill(now time.Time) {
 	g.at = now
 }
 
+var errBusy = errors.New("tsubasa: over the time allowed for unauthenticated handshakes; not tried")
+
 type keyring struct {
 	keys     []*serverKey
 	resp     *Responder
+	look     *mimic.Server
+	syn      *synGate
 	reserved []netip.Prefix
-	gate     trialGate
 	refused  eventLog
+	unowned  eventLog
+	gate     trialGate
+	failed   eventLog
 }
 
 func newKeyring(cfg Config) *keyring {
@@ -124,7 +150,12 @@ func newKeyring(cfg Config) *keyring {
 			sk.allowed = append([]netip.Prefix(nil), allowed...)
 			k.reserved = append(k.reserved, allowed...)
 		}
-		if cfg.Obfs {
+		switch {
+		case cfg.lookSegments():
+			sk.obf = mimic.NewRecordShaper(psk)
+		case cfg.lookQUIC():
+			sk.obf = mimic.NewDataShaper(psk, false)
+		case cfg.Obfs:
 			sk.obf = NewObfuscator(psk, cfg.ObfsMode)
 		}
 		k.keys = append(k.keys, sk)
@@ -137,21 +168,29 @@ func newKeyring(cfg Config) *keyring {
 		add(p.Name, p.PSK, p.AllowedIPs, p.Refuse)
 	}
 	k.resp = NewMultiResponder(psks)
-	caps := DefaultCapabilities
-	if cfg.DisablePQ {
-		caps &^= CapPQ
-	}
+	k.syn = newSynGate(psks)
+	caps := cfg.announced(DefaultCapabilities)
 	if !cfg.Streams {
-		caps &^= CapStream | CapDatagram
+		caps &^= CapStream | CapDatagram | CapOldStream
 	}
 	k.resp.Announce(caps)
+	if cfg.Look != "" {
+		k.look = mimic.NewServer(psks, mimic.DefaultShape)
+		k.look.Responder().Announce(caps)
+	}
 	return k
+}
+
+func (k *keyring) noteRefused(log logger.ContextLogger, key *serverKey, from fmt.Stringer) {
+	if n, due := k.refused.count(time.Now()); due && log != nil {
+		log.Warn("tsubasa: refused ", n, " handshake(s), the latest from ", from, " as ", key.who(), ": ", key.refuse)
+	}
 }
 
 func (k *keyring) accept(pkt []byte, only int, from net.Addr, log logger.ContextLogger) (resp []byte, sess *Session, key *serverKey, err error) {
 	start := time.Now()
 	if only < 0 && !k.gate.open(start) {
-		return nil, nil, nil, errors.New("tsubasa: trial gate exhausted")
+		return nil, nil, nil, errBusy
 	}
 	resp, sess, i, err := k.resp.AcceptKey(pkt, only)
 	if only < 0 && errors.Is(err, ErrAuth) {
@@ -165,10 +204,8 @@ func (k *keyring) accept(pkt []byte, only int, from net.Addr, log logger.Context
 	}
 	sk := k.keys[i]
 	if sk.refuse != "" {
-		if n, due := k.refused.count(time.Now()); due && log != nil {
-			log.Warn("tsubasa: refused ", n, " handshake(s), latest from ", from, " as ", sk.who(), ": ", sk.refuse)
-		}
-		return nil, nil, nil, fmt.Errorf("tsubasa: handshake under refused key (%s)", sk.who())
+		k.noteRefused(log, sk, from)
+		return nil, nil, nil, fmt.Errorf("tsubasa: handshake under a refused key (%s)", sk.who())
 	}
 	return resp, sess, sk, nil
 }
@@ -209,22 +246,35 @@ type streamKey struct {
 }
 
 type serverUDPSink struct {
-	conn    net.PacketConn
+	wire    packetWire
 	batch   *udpBatchWriter
 	fakeTCP bool
 }
 
 type Server struct {
-	ctx     context.Context
-	cancel  context.CancelFunc
-	logger  logger.ContextLogger
-	cfg     Config
-	keys    *keyring
-	handler ServerHandler
+	ctx          context.Context
+	cancel       context.CancelFunc
+	logger       logger.ContextLogger
+	cfg          Config
+	keys         *keyring
+	handler      ServerHandler
+	upstreamHook func(ctx context.Context, sid uint32) (serverUpstream, error)
+
+	oldStreamsNoted atomic.Bool
+	look            *serverLook
+	segLook         *mimic.SegAcceptor
+	sayPorts        []uint16
+	single          bool
+	current         atomic.Pointer[serverSession]
+	singleOnce      sync.Once
+	born            atomic.Uint64
+	splices         chan struct{}
+	siteAddr        atomic.Pointer[string]
+	lookWatchOnce   sync.Once
 
 	mu       sync.Mutex
 	udpSink  atomic.Pointer[serverUDPSink]
-	udpConns []net.PacketConn
+	wires    []packetWire
 	sessions map[uint32]*serverSession
 	hints    map[netip.AddrPort]int
 
@@ -234,6 +284,9 @@ type Server struct {
 	streamMu    sync.Mutex
 	streamConns map[streamKey]*serverStreams
 	pathMem     map[pathKey]pathMemory
+	rateOnce    sync.Once
+	rateLine    *rateLine
+	streamFails eventLog
 
 	tcpMu      sync.Mutex
 	tcpConns   map[*StreamConn]struct{}
@@ -242,6 +295,10 @@ type Server struct {
 
 	txBufPool  sync.Pool
 	txSlabPool sync.Pool
+
+	siteMu   sync.Mutex
+	site     *sitestack.Stack
+	siteDone bool
 }
 
 type serverSession struct {
@@ -249,6 +306,11 @@ type serverSession struct {
 	sink       *serverUDPSink
 	link       *Link
 	key        *serverKey
+	up         serverUpstream
+	sent       atomic.Uint64
+	sentSeen   uint64
+	kaAnswered atomic.Int64
+	born       uint64
 	pacer      *Pacer
 	rb         *ReorderBuffer
 	rbMu       sync.Mutex
@@ -256,6 +318,11 @@ type serverSession struct {
 	done       chan struct{}
 	cancel     context.CancelFunc
 	wg         sync.WaitGroup
+	fecMu      sync.Mutex
+	fecRest    calm
+	fecAsked   fecAsk
+	after      atomic.Pointer[serverSession]
+	heir       atomic.Pointer[serverSession]
 	mu         sync.Mutex
 	peer       net.Addr
 	paths      [MaxPaths]net.Addr
@@ -270,22 +337,32 @@ func (ss *serverSession) udpSink() *serverUDPSink {
 	return ss.srv.udpSink.Load()
 }
 
-func (ss *serverSession) touch(path uint8, addr net.Addr) {
-	ss.touchAt(path, addr, time.Now())
+func (ss *serverSession) upstream() serverUpstream {
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	return ss.up
 }
 
-func (ss *serverSession) touchAt(path uint8, addr net.Addr, now time.Time) {
+func (ss *serverSession) touch(path uint8, addr net.Addr) bool {
+	return ss.touchAt(path, addr, time.Now())
+}
+
+func (ss *serverSession) touchAt(path uint8, addr net.Addr, now time.Time) (moved bool) {
 	ss.mu.Lock()
-	if addr != nil {
+	if addr != nil && int(path) < MaxPaths {
+		at := ss.paths[path]
+		if path == 0 || ss.peer == nil {
+			at = ss.peer
+		}
+		moved = at != nil && !sameNetAddr(at, addr)
 		if path == 0 || ss.peer == nil {
 			ss.peer = addr
 		}
-		if int(path) < MaxPaths {
-			ss.paths[path] = addr
-		}
+		ss.paths[path] = addr
 	}
 	ss.last = now
 	ss.mu.Unlock()
+	return moved
 }
 
 func (ss *serverSession) pathAddr(path uint8) net.Addr {
@@ -392,17 +469,19 @@ func NewServer(options ServerOptions) (*Server, error) {
 	}
 	ctx, cancel := context.WithCancel(options.Context)
 	return &Server{
-		ctx:         ctx,
-		cancel:      cancel,
-		logger:      options.Logger,
-		cfg:         options.Config,
-		keys:        newKeyring(options.Config),
-		handler:     options.Handler,
-		sessions:    make(map[uint32]*serverSession),
-		hints:       make(map[netip.AddrPort]int),
-		byIP:        make(map[netip.Addr]hubRoute),
-		streamConns: make(map[streamKey]*serverStreams),
-		tcpConns:    make(map[*StreamConn]struct{}),
+		ctx:          ctx,
+		cancel:       cancel,
+		logger:       options.Logger,
+		cfg:          options.Config,
+		keys:         newKeyring(options.Config),
+		handler:      options.Handler,
+		upstreamHook: options.Upstream,
+		sessions:     make(map[uint32]*serverSession),
+		hints:        make(map[netip.AddrPort]int),
+		byIP:         make(map[netip.Addr]hubRoute),
+		streamConns:  make(map[streamKey]*serverStreams),
+		tcpConns:     make(map[*StreamConn]struct{}),
+		splices:      make(chan struct{}, lookSpliceMax),
 		txBufPool: sync.Pool{
 			New: func() any {
 				b := make([]byte, 0, 2048)
@@ -421,27 +500,23 @@ func NewServer(options ServerOptions) (*Server, error) {
 func (s *Server) Close() error {
 	s.closedOnce.Do(func() {
 		s.cancel()
+		s.closeSite()
 		s.mu.Lock()
-		sink := s.udpSink.Swap(nil)
-		if sink != nil {
-			_ = sink.conn.Close()
-		}
-		conns := s.udpConns
-		s.udpConns = nil
-		for _, c := range conns {
-			_ = c.Close()
-		}
+		s.udpSink.Store(nil)
+		wires := s.wires
+		s.wires = nil
 		sessions := make([]*serverSession, 0, len(s.sessions))
 		for _, ss := range s.sessions {
 			sessions = append(sessions, ss)
 		}
 		clear(s.sessions)
 		s.mu.Unlock()
-
-		for _, ss := range sessions {
-			s.closeUDPSession(ss)
+		for _, w := range wires {
+			_ = w.Close()
 		}
-
+		for _, ss := range sessions {
+			s.closeSession(ss)
+		}
 		s.tcpMu.Lock()
 		tcs := make([]*StreamConn, 0, len(s.tcpConns))
 		for sc := range s.tcpConns {
@@ -451,22 +526,24 @@ func (s *Server) Close() error {
 		for _, sc := range tcs {
 			_ = sc.Close()
 		}
-
-		s.streamMu.Lock()
-		scs := make([]*serverStreams, 0, len(s.streamConns))
-		for _, st := range s.streamConns {
-			scs = append(scs, st)
-		}
-		clear(s.streamConns)
-		s.streamMu.Unlock()
-		for _, st := range scs {
-			st.conn.Close()
-			st.conn.Wait()
-		}
-
+		s.closeStreams()
 		s.sessionWg.Wait()
 	})
 	return nil
+}
+
+func (s *Server) closeStreams() {
+	s.streamMu.Lock()
+	scs := make([]*serverStreams, 0, len(s.streamConns))
+	for _, st := range s.streamConns {
+		scs = append(scs, st)
+	}
+	clear(s.streamConns)
+	s.streamMu.Unlock()
+	for _, st := range scs {
+		st.conn.Close()
+		st.conn.Wait()
+	}
 }
 
 func (s *Server) registerIP(ip netip.Addr, owner any, user string, queue *tun.OutboundQueue) {
@@ -552,46 +629,113 @@ func (s *Server) ServePacketConns(ctx context.Context, conns []net.PacketConn) e
 		return errors.New("tsubasa: at least one UDP PacketConn is required")
 	}
 	warnedRcv := false
+	wires := make([]packetWire, 0, len(conns))
 	for _, conn := range conns {
 		if rcvBuf := setUDPSocketBuffers(conn); !warnedRcv && rcvBuf > 0 && rcvBuf < 1<<20 && s.logger != nil {
 			warnedRcv = true
 			s.logger.Warn("tsubasa: UDP receive buffer capped at ", rcvBuf, " bytes; consider raising net.core.rmem_max or granting CAP_NET_ADMIN")
 		}
-	}
-	s.mu.Lock()
-	s.udpConns = append([]net.PacketConn(nil), conns...)
-	s.mu.Unlock()
-	sinks := make([]*serverUDPSink, len(conns))
-	for i, c := range conns {
-		_, isFake := c.(fakeTCPMarker)
-		sinks[i] = &serverUDPSink{
-			conn:    c,
-			batch:   newUDPBatchWriter(c),
-			fakeTCP: isFake,
+		switch c := conn.(type) {
+		case packetWire:
+			wires = append(wires, c)
+		case *fakeTCPPacketConn:
+			port := 0
+			if la, ok := c.LocalAddr().(*net.UDPAddr); ok {
+				port = la.Port
+			}
+			wires = append(wires, &faketcpServerConn{l: c.l, first: port, last: port})
+		default:
+			wires = append(wires, &packetConnWire{c: conn})
 		}
 	}
-	s.udpSink.Store(sinks[0])
+	return s.ServeWires(ctx, wires...)
+}
 
+// ServeWire runs the receive and session management loops on one wire until ctx is cancelled.
+func (s *Server) ServeWire(ctx context.Context, wire packetWire) error {
+	return s.ServeWires(ctx, wire)
+}
+
+// ServeWires runs the receive and session management loops on the given wires
+// (UDP sockets, a port range, a fake-TCP listener, or a carried wire) until ctx
+// is cancelled.
+func (s *Server) ServeWires(ctx context.Context, wires ...packetWire) error {
+	if len(wires) == 0 {
+		return errors.New("tsubasa: at least one wire is required")
+	}
+	if err := s.cfg.Validate(); err != nil {
+		return err
+	}
+	if s.cfg.Look == "tls" && s.cfg.Transport != "faketcp" {
+		return errLookNeedsStream
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stopSrv := context.AfterFunc(s.ctx, cancel)
+	defer stopSrv()
+
+	var conns []packetWire
+	primary := make(map[packetWire]bool, len(wires))
+	for _, w := range wires {
+		if w == nil {
+			continue
+		}
+		primary[w] = true
+		if set, ok := w.(*PortSet); ok {
+			conns = append(conns, set.listeners()...)
+			s.logf("server: listening on %d ports", len(set.socks))
+			continue
+		}
+		conns = append(conns, w)
+	}
+	if len(conns) == 0 {
+		return errors.New("tsubasa: at least one wire is required")
+	}
+	for _, w := range wires {
+		if ft, ok := w.(*faketcpServerConn); ok && s.cfg.lookSegments() {
+			var stranger func([]byte)
+			if s.cfg.LookTarget != "" {
+				stranger = s.toSite(ft)
+			}
+			ft.admit(s.keys.syn, stranger)
+		}
+	}
+	s.mu.Lock()
+	s.wires = append(s.wires, wires...)
+	s.mu.Unlock()
+	if s.cfg.lookQUIC() {
+		if err := s.startLook(runCtx); err != nil {
+			return err
+		}
+	}
+	if s.cfg.lookSegments() {
+		s.startSegLook(runCtx)
+	}
+	sinks := make([]*serverUDPSink, len(conns))
+	for i, c := range conns {
+		_, isFake := c.(*faketcpServerConn)
+		sinks[i] = &serverUDPSink{wire: c, batch: newUDPBatchWriter(c), fakeTCP: isFake}
+	}
+	s.udpSink.Store(sinks[0])
 	for _, c := range conns {
+		c := c
 		stopCancel := context.AfterFunc(ctx, func() { _ = c.SetReadDeadline(time.Now()) })
 		defer stopCancel()
 		stopSrv := context.AfterFunc(s.ctx, func() { _ = c.SetReadDeadline(time.Now()) })
 		defer stopSrv()
 	}
-
 	s.sessionWg.Add(1)
 	go func() {
 		defer s.sessionWg.Done()
-		s.reaper(ctx)
+		s.reaper(runCtx)
 	}()
-
 	var rxWg sync.WaitGroup
 	errs := make(chan error, len(conns))
 	for _, sink := range sinks {
 		rxWg.Add(1)
 		go func(sk *serverUDPSink) {
 			defer rxWg.Done()
-			if err := s.serveOnePacketConn(ctx, sk); err != nil {
+			if err := s.recvLoop(runCtx, sk); err != nil {
 				select {
 				case errs <- err:
 				default:
@@ -600,6 +744,18 @@ func (s *Server) ServePacketConns(ctx context.Context, conns []net.PacketConn) e
 		}(sink)
 	}
 	rxWg.Wait()
+	cancel()
+	for _, c := range conns {
+		if !primary[c] {
+			_ = c.Close()
+		}
+	}
+	s.closeStreams()
+	s.closeAllSessions()
+	s.closeSite()
+	if ctx.Err() != nil || s.ctx.Err() != nil {
+		return nil
+	}
 	select {
 	case err := <-errs:
 		return err
@@ -608,53 +764,104 @@ func (s *Server) ServePacketConns(ctx context.Context, conns []net.PacketConn) e
 	}
 }
 
-func (s *Server) serveOnePacketConn(ctx context.Context, sink *serverUDPSink) error {
-	rxBuf := make([]byte, 0, maxDatagram)
-	if br := newUDPBatchReader(sink.conn); br != nil {
-		for {
-			n, err := br.readBatch()
-			if err != nil {
-				if ctx.Err() != nil || s.ctx.Err() != nil {
-					return nil
-				}
-				return err
-			}
-			now := time.Now()
-			for i := 0; i < n; i++ {
-				s.handleRawUDPPacket(ctx, sink, &rxBuf, br.packet(i), br.addr(i), now)
-			}
-		}
-	}
-
+func (s *Server) recvLoop(ctx context.Context, sink *serverUDPSink) error {
 	buf := make([]byte, maxDatagram)
 	for {
-		n, addr, err := sink.conn.ReadFrom(buf)
+		if ctx.Err() != nil || s.ctx.Err() != nil {
+			return nil
+		}
+		_ = sink.wire.SetReadDeadline(time.Now().Add(time.Second))
+		n, addr, err := sink.wire.ReadFromUDP(buf)
 		if err != nil {
+			if isTimeoutErr(err) {
+				continue
+			}
 			if ctx.Err() != nil || s.ctx.Err() != nil {
 				return nil
 			}
 			return err
 		}
-		s.handleRawUDPPacket(ctx, sink, &rxBuf, buf[:n], addr, time.Now())
+		s.handleRawUDPPacket(ctx, sink, buf[:n], addr)
 	}
 }
 
-func (s *Server) handleRawUDPPacket(ctx context.Context, sink *serverUDPSink, rxBuf *[]byte, pkt []byte, addr net.Addr, now time.Time) {
+type packetConnWire struct {
+	c net.PacketConn
+}
+
+func (w *packetConnWire) ReadFromUDP(b []byte) (int, *net.UDPAddr, error) {
+	n, addr, err := w.c.ReadFrom(b)
+	if err != nil {
+		return n, nil, err
+	}
+	ua, ok := addr.(*net.UDPAddr)
+	if !ok {
+		return 0, nil, fmt.Errorf("tsubasa: unexpected address type %T", addr)
+	}
+	return n, ua, nil
+}
+
+func (w *packetConnWire) WriteToUDP(b []byte, addr *net.UDPAddr) (int, error) {
+	return w.c.WriteTo(b, addr)
+}
+func (w *packetConnWire) SetReadDeadline(t time.Time) error { return w.c.SetReadDeadline(t) }
+func (w *packetConnWire) LocalAddr() net.Addr               { return w.c.LocalAddr() }
+func (w *packetConnWire) Close() error                      { return w.c.Close() }
+
+func asUDPAddr(addr net.Addr) *net.UDPAddr {
+	if addr == nil {
+		return nil
+	}
+	if ua, ok := addr.(*net.UDPAddr); ok {
+		return ua
+	}
+	ap, err := netip.ParseAddrPort(addr.String())
+	if err != nil {
+		return nil
+	}
+	return net.UDPAddrFromAddrPort(ap)
+}
+
+func addrPortOf(addr net.Addr) netip.AddrPort {
+	if ua, ok := addr.(*net.UDPAddr); ok && ua != nil {
+		return flowKey(ua)
+	}
+	if addr == nil {
+		return netip.AddrPort{}
+	}
+	ap, err := netip.ParseAddrPort(addr.String())
+	if err != nil {
+		return netip.AddrPort{}
+	}
+	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+}
+
+func (s *Server) handleRawUDPPacket(ctx context.Context, sink *serverUDPSink, pkt []byte, addr net.Addr) {
 	key := -1
-	if s.cfg.Obfs {
-		inner, k, ok := s.unwrapUDP(pkt, addr)
+	if s.look != nil && len(pkt) > 0 && pkt[0]&0x80 != 0 {
+		s.lookLong(ctx, pkt, addr, sink)
+		return
+	}
+	if s.cfg.shaped() {
+		inner, k, ok := s.unwrap(pkt, addr)
 		if !ok {
+			if s.look != nil {
+				s.lookStray(pkt, addr, sink)
+			}
+			if s.segLook != nil {
+				s.lookSegment(ctx, pkt, addr, sink)
+			}
 			return
 		}
 		pkt, key = inner, k
 	}
-	s.handleUDPPacket(ctx, sink, rxBuf, pkt, addr, key, now)
+	s.handle(ctx, sink, pkt, addr, key)
 }
 
-func (s *Server) unwrapUDP(pkt []byte, addr net.Addr) (inner []byte, key int, ok bool) {
+func (s *Server) unwrap(pkt []byte, addr net.Addr) (inner []byte, key int, ok bool) {
 	ks := s.keys.keys
 	if len(ks) == 1 {
-		inner, err := ks[0].obf.UnwrapInPlace(pkt)
+		inner, err := ks[0].obf.Unwrap(pkt)
 		return inner, 0, err == nil
 	}
 	fits := func(i int) bool {
@@ -670,10 +877,7 @@ func (s *Server) unwrapUDP(pkt []byte, addr net.Addr) (inner []byte, key int, ok
 		s.mu.Unlock()
 		return ss != nil && ss.key == ks[i]
 	}
-	var from netip.AddrPort
-	if ap, err := netip.ParseAddrPort(addr.String()); err == nil {
-		from = ap
-	}
+	from := addrPortOf(addr)
 	s.mu.Lock()
 	hint, hinted := s.hints[from]
 	s.mu.Unlock()
@@ -706,86 +910,190 @@ func (s *Server) unwrapUDP(pkt []byte, addr net.Addr) (inner []byte, key int, ok
 		s.hints[from] = key
 		s.mu.Unlock()
 	}
-	inner, err := ks[key].obf.UnwrapInPlace(pkt)
+	inner, err := ks[key].obf.Unwrap(pkt)
 	return inner, key, err == nil
 }
 
-func (s *Server) writeUDPTo(ss *serverSession, wire []byte, addr net.Addr) (int, error) {
-	if ss.key.obf != nil {
-		wire = ss.key.obf.Wrap(wire)
+func (s *Server) outbound(ss *serverSession, b []byte, addr net.Addr) ([]byte, net.Addr) {
+	if ss.link != nil && len(b) >= 12 && binary.BigEndian.Uint32(b[0:4]) == ss.link.ID() {
+		if path := b[4] & 0x7f; path != 0 && int(path) < MaxPaths {
+			if a := ss.pathAddr(path); a != nil {
+				addr = a
+			}
+		}
 	}
+	if ss.key != nil && ss.key.obf != nil {
+		b = ss.key.obf.Wrap(b)
+	}
+	return b, addr
+}
+
+func (s *Server) writeUDPTo(ss *serverSession, wire []byte, addr net.Addr) (int, error) {
+	wire, addr = s.outbound(ss, wire, addr)
+	return s.writeRawUDPTo(ss, wire, addr)
+}
+
+func (s *Server) writeRawUDPTo(ss *serverSession, wire []byte, addr net.Addr) (int, error) {
 	sink := ss.udpSink()
 	if sink == nil {
 		return 0, net.ErrClosed
 	}
-	return sink.conn.WriteTo(wire, addr)
+	ua := asUDPAddr(addr)
+	if ua == nil {
+		return 0, errors.New("tsubasa: peer address is not UDP")
+	}
+	return sink.wire.WriteToUDP(wire, ua)
 }
 
-func (s *Server) handleUDPPacket(ctx context.Context, sink *serverUDPSink, rxBuf *[]byte, pkt []byte, addr net.Addr, key int, now time.Time) {
-	if IsInit(pkt) {
-		resp, sess, sk, err := s.keys.accept(pkt, key, addr, s.logger)
-		if err != nil {
-			if resp != nil && sk != nil {
-				if sk.obf != nil {
-					resp = sk.obf.Wrap(resp)
-				}
-				replySink := sink
-				if replySink == nil {
-					replySink = s.udpSink.Load()
-				}
-				if replySink != nil {
-					_, _ = replySink.conn.WriteTo(resp, addr)
-				}
-			}
-			return
-		}
-		linkCfg := s.cfg
-		if sink != nil && sink.fakeTCP {
-			linkCfg.MaxWire = max(linkCfg.maxWire()-fakeTCPWireOverhead, 256)
-		}
-		l, err := linkCfg.newLink(sess)
-		if err != nil {
-			return
-		}
-		var rb *ReorderBuffer
-		if s.cfg.Reorder {
-			rb = NewReorderBuffer(0, s.cfg.reorderDepth(), s.cfg.reorderHold())
-			rb.AcceptLate(time.Second)
-		}
-		sesCtx, sesCancel := context.WithCancel(s.ctx)
-		var ssPacer *Pacer
-		if s.cfg.CC {
-			ssPacer = NewPacer(0)
-		}
-		ss := &serverSession{
-			srv:    s,
-			sink:   sink,
-			link:   l,
-			key:    sk,
-			pacer:  ssPacer,
-			rb:     rb,
-			done:   make(chan struct{}),
-			cancel: sesCancel,
-			peer:   addr,
-			last:   time.Now(),
-		}
-		ss.queue = s.handler.NewOutboundQueue(ss.writePacketBuffers)
-		ss.paths[0] = addr
-
+func (s *Server) accept(ctx context.Context, pkt []byte, addr net.Addr, only int, sink *serverUDPSink) {
+	from := addrPortOf(addr)
+	if only < 0 && len(s.keys.keys) > 1 {
 		s.mu.Lock()
-		s.sessions[l.ID()] = ss
+		hint, hinted := s.hints[from]
 		s.mu.Unlock()
-
-		_, _ = s.writeUDPTo(ss, resp, addr)
-
-		ss.wg.Add(1)
-		go func() {
-			defer ss.wg.Done()
-			s.runUDPSessionLoops(sesCtx, ss)
-		}()
+		if hinted && hint < len(s.keys.keys) {
+			only = hint
+		}
+	}
+	resp, sess, key, err := s.keys.accept(pkt, only, addr, s.logger)
+	if err != nil && only >= 0 && errors.Is(err, ErrAuth) && len(s.keys.keys) > 1 {
+		resp, sess, key, err = s.keys.accept(pkt, -1, addr, s.logger)
+	}
+	if err != nil {
+		if n, due := s.keys.failed.count(time.Now()); due {
+			s.logf("%d handshake(s) did not complete, the latest from %v: %v", n, addr, err)
+		}
+		if resp != nil {
+			ss := &serverSession{srv: s, sink: sink, key: key}
+			_, _ = s.writeUDPTo(ss, resp, addr)
+		}
 		return
 	}
+	if len(s.keys.keys) > 1 {
+		for i, k := range s.keys.keys {
+			if k == key {
+				s.mu.Lock()
+				s.hints[from] = i
+				s.mu.Unlock()
+				break
+			}
+		}
+	}
+	s.adopt(ctx, sess, key, addr, sink, func(ss *serverSession) error {
+		_, err := s.writeUDPTo(ss, resp, addr)
+		return err
+	})
+}
 
+func (s *Server) adopt(ctx context.Context, sess *Session, key *serverKey, addr net.Addr, sink *serverUDPSink, answer func(*serverSession) error) {
+	cfg := s.cfg
+	if sink != nil && sink.fakeTCP && s.cfg.Transport != "faketcp" {
+		cfg.MaxWire = max(cfg.maxWire()-fakeTCPWireOverhead, 256)
+	}
+	l, err := cfg.newLink(sess, true)
+	if err != nil {
+		s.logf("link: %v", err)
+		return
+	}
+	var up serverUpstream
+	if s.upstreamHook != nil {
+		up, err = s.upstreamHook(ctx, l.ID())
+		if err != nil {
+			s.logf("upstream for session %d: %v", l.ID(), err)
+			return
+		}
+	}
+	if s.cfg.Streams && l.PeerAnnounced(CapOldStream) && !l.Has(CapStream) && s.oldStreamsNoted.CompareAndSwap(false, true) {
+		if s.logger != nil {
+			s.logger.Warn("tsubasa: the client at ", addr, " is 1.0.0-rc.2 to rc.2.5 (it announces those releases' streams, which this build does not read): no stream is opened with it, and what it sends goes as packets, until it is 1.0.0-rc.3 or later. Said once, of the first such client")
+		}
+	}
+	sesCtx, sesCancel := context.WithCancel(s.ctx)
+	var rb *ReorderBuffer
+	if s.cfg.Reorder {
+		rb = NewReorderBuffer(0, s.cfg.reorderDepth(), s.cfg.reorderHold())
+		rb.AcceptLate(time.Second)
+	}
+	var ssPacer *Pacer
+	if s.cfg.CC {
+		ssPacer = NewPacer(0)
+	}
+	ss := &serverSession{
+		srv:    s,
+		sink:   sink,
+		link:   l,
+		key:    key,
+		up:     up,
+		pacer:  ssPacer,
+		rb:     rb,
+		done:   make(chan struct{}),
+		cancel: sesCancel,
+		born:   s.born.Add(1),
+		peer:   addr,
+		last:   time.Now(),
+	}
+	ss.paths[0] = addr
+	if s.handler != nil {
+		ss.queue = s.handler.NewOutboundQueue(ss.writePacketBuffers)
+	}
+	s.mu.Lock()
+	if _, exists := s.sessions[l.ID()]; exists {
+		s.mu.Unlock()
+		sesCancel()
+		if up != nil {
+			_ = up.Close()
+		}
+		s.logf("session id collision %d; rejecting new handshake", l.ID())
+		return
+	}
+	s.sessions[l.ID()] = ss
+	s.mu.Unlock()
+	if err := answer(ss); err != nil {
+		s.logf("write resp: %v", err)
+		s.mu.Lock()
+		if s.sessions[l.ID()] == ss {
+			delete(s.sessions, l.ID())
+		}
+		s.mu.Unlock()
+		select {
+		case <-ss.done:
+		default:
+			close(ss.done)
+		}
+		sesCancel()
+		if up != nil {
+			_ = up.Close()
+		}
+		return
+	}
+	if key.name != "" {
+		s.logf("session %d up for %v (%s)", l.ID(), addr, key.who())
+	} else {
+		s.logf("session %d up for %v", l.ID(), addr)
+	}
+	if up != nil {
+		if s.single {
+			s.closeUnheard(ss)
+			s.singleOnce.Do(func() { go s.pumpSingle(sesCtx, up) })
+		} else {
+			go s.pumpUpstream(sesCtx, ss)
+		}
+	}
+	ss.wg.Add(1)
+	go func() {
+		defer ss.wg.Done()
+		s.runUDPSessionLoops(sesCtx, ss)
+	}()
+}
+
+func (s *Server) handle(ctx context.Context, sink *serverUDPSink, pkt []byte, addr net.Addr, key int) {
+	if IsInit(pkt) {
+		if s.look != nil {
+			return
+		}
+		s.accept(ctx, pkt, addr, key, sink)
+		return
+	}
 	if len(pkt) < 4 {
 		return
 	}
@@ -796,54 +1104,71 @@ func (s *Server) handleUDPPacket(ctx context.Context, sink *serverUDPSink, rxBuf
 	if ss == nil || (key >= 0 && ss.key != s.keys.keys[key]) {
 		return
 	}
-	var touched bool
-	onStream := func(token uint32, data []byte) {
-		var pktPath uint8
-		if len(pkt) >= 12 {
-			pktPath = ParseCounter(binary.BigEndian.Uint64(pkt[4:12])).Path
-		}
-		ss.touchAt(pktPath, addr, now)
-		touched = true
-		s.onStreamRaw(ctx, ss, token, data)
-	}
-	evs, path, nextBuf, err := ss.link.DecodeOnInto(*rxBuf, pkt, now, onStream)
-	*rxBuf = nextBuf
+	evs, path, newest, err := ss.link.DecodeOn(pkt)
 	if err != nil {
 		return
 	}
-	if !touched {
-		ss.touchAt(path, addr, now)
+	if !newest {
+		ss.touch(path, nil)
+	} else {
+		if port, ok := sink.wire.(*portSock); ok {
+			if ua := asUDPAddr(addr); ua != nil {
+				port.confirm(ua)
+			}
+		}
+		if ss.touch(path, addr) {
+			ss.link.PathMoved(path)
+		}
 	}
 	for _, ev := range evs {
 		switch ev.Type {
 		case EventData:
 			s.deliverUDPUp(ss, ev)
-		case EventProbeReq:
-			for _, spec := range ev.Specs {
-				for i := 0; i < int(spec.Count); i++ {
-					if p, perr := ss.link.EncodeProbe(ev.Gen, int(spec.Size)); perr == nil {
-						_, _ = s.writeUDPTo(ss, p, addr)
-					}
-				}
+		case EventKeepalive:
+			if ev.InPlaceOf != nil {
+				s.inPlaceOf(ss, ev.InPlaceOf)
 			}
+			if s.single {
+				s.heard(ss)
+			}
+			if now := time.Now().UnixNano(); now-ss.kaAnswered.Load() > int64(500*time.Millisecond) {
+				ss.kaAnswered.Store(now)
+				_, _ = s.writeUDPTo(ss, ss.link.KeepaliveOn(path), addr)
+			}
+		case EventPortsAsk:
+			ports := s.sayPorts
+			if set, ok := sink.wire.(interface{ ports() []uint16 }); ok && ports == nil {
+				ports = set.ports()
+			} else if la, ok := sink.wire.LocalAddr().(*net.UDPAddr); ok && ports == nil {
+				ports = []uint16{uint16(la.Port)}
+			}
+			if len(ports) > 1 {
+				ss.link.Carry(ev.Carry)
+			}
+			if len(ports) > 0 {
+				_, _ = s.writeUDPTo(ss, ss.link.EncodePortsOn(path, ports), addr)
+			}
+		case EventProbeReq:
+			s.respondProbeReq(ss, ev.Gen, ev.Specs)
 		case EventShapeCfg:
-			_ = ss.link.SetWindow(ev.Win, ev.MaxWire)
+			if err := ss.link.SetWindow(ev.Win, ev.MaxWire); err != nil {
+				s.logf("session %d shapecfg rejected: %v", id, err)
+			} else {
+				s.logf("session %d egress shaped to wire [%d,%d] mtu %d", id, ev.Win.Lo, ev.Win.Hi, ev.MaxWire)
+			}
 		case EventFecCfg:
 			ss.link.SetRedundancy(ev.Redundancy)
 			ss.link.SetEgressLoss(ev.LossPPM)
 		case EventNack:
-			peer, _ := ss.snapshot()
-			if peer != nil {
-				for _, w := range ss.link.AnswerNack(ev.Nacks) {
-					_, _ = s.writeUDPTo(ss, w, peer)
-				}
-			}
+			s.answerNack(ss, ev.Nacks)
 		case EventReply:
 			for _, w := range ev.Reply {
-				_, _ = s.writeUDPTo(ss, w, addr)
+				if _, err := s.writeUDPTo(ss, w, addr); err != nil {
+					break
+				}
 			}
 		case EventStream:
-			s.onStreamRaw(ctx, ss, ev.Token, ev.Data)
+			s.onStream(ctx, ss, ev)
 		}
 	}
 }
@@ -868,6 +1193,18 @@ func (s *Server) writeUp(ss *serverSession, pkt []byte) {
 	if !s.keys.admit(ss.key, pkt) {
 		return
 	}
+	if s.single {
+		s.heard(ss)
+	}
+	if up := ss.upstream(); up != nil {
+		if err := up.WriteApp(pkt); err != nil {
+			s.logf("upstream write (sid %d): %v", ss.link.ID(), err)
+		}
+		return
+	}
+	if s.handler == nil {
+		return
+	}
 	if src, _, ok := innerIPs(pkt); ok && ss.addInner(src) {
 		s.registerIP(src, ss, ss.key.name, ss.queue)
 	}
@@ -875,27 +1212,85 @@ func (s *Server) writeUp(ss *serverSession, pkt []byte) {
 	_ = s.handler.WriteInboundBuffers([]*buf.Buffer{b})
 }
 
+func (s *Server) answerNack(ss *serverSession, nacks []NackEntry) {
+	peer, _ := ss.snapshot()
+	if peer == nil {
+		return
+	}
+	for _, w := range ss.link.AnswerNack(nacks) {
+		if _, err := s.writeUDPTo(ss, w, peer); err != nil {
+			return
+		}
+	}
+}
+
+func (s *Server) respondProbeReq(ss *serverSession, gen uint32, specs []ProbeSpec) {
+	peer, _ := ss.snapshot()
+	if peer == nil {
+		return
+	}
+	for _, size := range probeSizes(specs) {
+		wire, err := ss.link.EncodeProbe(gen, size)
+		if err != nil {
+			continue
+		}
+		if _, err := s.writeUDPTo(ss, wire, peer); err != nil {
+			return
+		}
+	}
+}
+
 func (s *Server) runUDPSessionLoops(ctx context.Context, ss *serverSession) {
 	var flushC <-chan time.Time
 	var adaptC <-chan time.Time
 	var harqC <-chan time.Time
 	var reorderC <-chan time.Time
-
+	var fecLog fecAdaptLog
+	var reported fecReported
+	var rest calm
+	var asked fecAsk
+	var adapt *time.Timer
+	ask := func(peer net.Addr) {
+		w, r, loss, symbols, k := s.cfg.FEC.ask(ss.link, &rest, s.cfg.FEC.minR(), false)
+		_, _ = s.writeUDPTo(ss, w, peer)
+		if r < 0 {
+			return
+		}
+		asked = fecAsk{l: ss.link, rest: r == 0, wide: rest.level == calmWide, r: r, loss: loss}
+		ss.fecMu.Lock()
+		ss.fecRest, ss.fecAsked = rest, asked
+		ss.fecMu.Unlock()
+		fecLog.report(s.cfg, ss.link, "server", loss, symbols, k, r)
+	}
 	if s.cfg.FEC.Enabled {
 		ft := time.NewTicker(s.cfg.FEC.flushInterval())
 		defer ft.Stop()
 		flushC = ft.C
-
-		at := time.NewTicker(s.cfg.FEC.adaptInterval())
-		defer at.Stop()
-		adaptC = at.C
-
+		adapt = time.NewTimer(jittered(s.cfg.FEC.adaptInterval()))
+		adaptC = adapt.C
 		if s.cfg.FEC.HARQ {
 			ht := time.NewTicker(harqScanInterval)
 			defer ht.Stop()
 			harqC = ht.C
 		}
 	}
+	defer func() {
+		if adapt != nil {
+			adapt.Stop()
+		}
+	}()
+	resetAdapt := func() {
+		if adapt == nil {
+			return
+		}
+		adapt.Stop()
+		select {
+		case <-adapt.C:
+		default:
+		}
+		adapt.Reset(jittered(s.cfg.FEC.adaptInterval()))
+	}
+	announced := !s.cfg.FEC.HARQ
 	if ss.rb != nil {
 		rt := time.NewTicker(s.cfg.reorderHold())
 		defer rt.Stop()
@@ -904,7 +1299,12 @@ func (s *Server) runUDPSessionLoops(ctx context.Context, ss *serverSession) {
 	ackT := time.NewTicker(pathTick)
 	defer ackT.Stop()
 	ticks := 0
-
+	ackEvery := s.cfg.ackTicks()
+	if ackEvery < 1 {
+		ackEvery = 1
+	}
+	var lastPaths string
+	var lastLog time.Time
 	for {
 		select {
 		case <-ctx.Done():
@@ -917,25 +1317,55 @@ func (s *Server) runUDPSessionLoops(ctx context.Context, ss *serverSession) {
 				continue
 			}
 			for _, w := range ss.link.Flush() {
-				_, _ = s.writeUDPTo(ss, w, peer)
+				if _, err := s.writeUDPTo(ss, w, peer); err != nil {
+					break
+				}
+			}
+			if !announced {
+				announced = true
+				_, _ = s.writeUDPTo(ss, ss.link.EncodeFecKeep(s.cfg.FEC.minR(), false), peer)
+			}
+			if prev := ss.after.Swap(nil); prev != nil {
+				prev.fecMu.Lock()
+				carriedRest, carried := prev.fecRest, prev.fecAsked
+				prev.fecMu.Unlock()
+				if carried.l != nil {
+					rest, asked = carriedRest, carried
+					_, _ = s.writeUDPTo(ss, asked.again(ss.link, s.cfg.FEC.minR()), peer)
+					asked.l = ss.link
+					ss.fecMu.Lock()
+					ss.fecRest, ss.fecAsked = rest, asked
+					ss.fecMu.Unlock()
+					resetAdapt()
+				}
+			}
+			if s.cfg.FEC.stirred(ss.link, &rest) {
+				ask(peer)
+			}
+			for _, w := range ss.link.NackScan() {
+				if _, err := s.writeUDPTo(ss, w, peer); err != nil {
+					break
+				}
 			}
 		case <-adaptC:
+			resetAdapt()
 			peer, _ := ss.snapshot()
 			if peer == nil {
 				continue
 			}
-			loss, symbols := ss.link.InboundLossSample()
-			k := int(ss.link.PeerGenerationSize() + 0.5)
-			r := s.cfg.FEC.redundancyFor(loss, symbols, k, s.cfg.FEC.minR())
-			ppm := int(loss * 1_000_000)
-			_, _ = s.writeUDPTo(ss, ss.link.EncodeFecCfg(r, ppm), peer)
+			if !reported.due(ss.link) {
+				continue
+			}
+			ask(peer)
 		case <-harqC:
 			peer, _ := ss.snapshot()
 			if peer == nil {
 				continue
 			}
 			for _, w := range ss.link.NackScan() {
-				_, _ = s.writeUDPTo(ss, w, peer)
+				if _, err := s.writeUDPTo(ss, w, peer); err != nil {
+					break
+				}
 			}
 		case <-reorderC:
 			now := time.Now()
@@ -945,19 +1375,69 @@ func (s *Server) runUDPSessionLoops(ctx context.Context, ss *serverSession) {
 			for _, p := range pkts {
 				s.writeUp(ss, p)
 			}
-		case <-ackT.C:
+		case now := <-ackT.C:
 			ticks++
 			for _, w := range ss.link.PathProbes() {
 				s.writePathOrPeer(ss, w)
 			}
-			if ticks >= int(pathAckInterval/pathTick) {
+			if ticks >= ackEvery {
 				ticks = 0
-				for _, w := range ss.link.EncodeAcks() {
-					s.writePathOrPeer(ss, w)
+				if ss.link.Received() {
+					for _, w := range ss.link.EncodeAcks() {
+						s.writePathOrPeer(ss, w)
+					}
+				}
+			}
+			if ss.link.Multipath() && now.Sub(lastLog) >= pathLogEvery {
+				lastLog = now
+				if line := describePaths(ss.link.Paths()); line != lastPaths {
+					lastPaths = line
+					s.logf("session %d paths (* carries traffic): %s", ss.link.ID(), line)
 				}
 			}
 		}
 	}
+}
+
+func describePaths(paths []PathStat) string {
+	var b strings.Builder
+	for i, p := range paths {
+		if i > 0 {
+			b.WriteString(" | ")
+		}
+		fmt.Fprintf(&b, "%d", p.ID)
+		if p.Active {
+			b.WriteString("*")
+		}
+		switch {
+		case p.Dead:
+			b.WriteString(" dead")
+		case !p.Known:
+			b.WriteString(" measuring")
+		default:
+			fmt.Fprintf(&b, " %.1f%% %dms", 100*p.Loss, p.MinRTT.Milliseconds())
+		}
+	}
+	return b.String()
+}
+
+type fecAdaptLog struct {
+	link   *Link
+	lastR  int
+	rounds int
+}
+
+func (a *fecAdaptLog) report(cfg Config, l *Link, who string, loss float64, symbols, k, r int) {
+	if cfg.Logger == nil {
+		return
+	}
+	a.rounds++
+	if r == a.lastR && a.rounds < 10 {
+		return
+	}
+	a.lastR, a.rounds = r, 0
+	a.link = l
+	cfg.Logger.Debug(fmt.Sprintf("fec: %s session %d: inbound loss %.2f%% over %d symbols, generations ~%d sources -> asking the peer for %d repairs/gen | peer asks %d", who, l.ID(), 100*loss, symbols, k, r, l.Redundancy()))
 }
 
 func (s *Server) writePathOrPeer(ss *serverSession, wire []byte) {
@@ -980,7 +1460,95 @@ func (s *Server) writePathOrPeer(ss *serverSession, wire []byte) {
 	}
 }
 
-func (s *Server) closeUDPSession(ss *serverSession) {
+func (s *Server) pumpUpstream(ctx context.Context, ss *serverSession) {
+	pacer := NewPacer(0)
+	up := ss.upstream()
+	if up == nil {
+		return
+	}
+	bare, _ := up.(bareUpstream)
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		for h := ss.heir.Load(); h != nil; h = ss.heir.Load() {
+			ss, pacer = h, NewPacer(0)
+		}
+		select {
+		case <-ss.done:
+			return
+		default:
+		}
+		var cl classed
+		var err error
+		if bare != nil {
+			cl, err = bare.nextBack()
+		} else {
+			cl.b, err = up.ReadApp()
+		}
+		if err != nil {
+			if err == errUpTimeout {
+				continue
+			}
+			return
+		}
+		if cl.bare {
+			if w, ok := encodeBare(ss.link, cl); ok {
+				ss.sent.Add(1)
+				peer, _ := ss.snapshot()
+				if _, err := s.writeUDPTo(ss, w, peer); err != nil {
+					s.logf("write to peer: %v", err)
+				}
+				continue
+			}
+			cl.b = cl.datagram()
+		}
+		s.sendUp(ss, cl.b, pacer)
+	}
+}
+
+func (s *Server) pumpSingle(ctx context.Context, up serverUpstream) {
+	pacer := NewPacer(0)
+	var last *serverSession
+	for ctx.Err() == nil {
+		app, err := up.ReadApp()
+		if err != nil {
+			if err == errUpTimeout {
+				continue
+			}
+			return
+		}
+		cur := s.current.Load()
+		if cur == nil {
+			continue
+		}
+		if cur != last {
+			pacer, last = NewPacer(0), cur
+		}
+		s.sendUp(cur, app, pacer)
+	}
+}
+
+func (s *Server) sendUp(ss *serverSession, app []byte, pacer *Pacer) {
+	ss.sent.Add(1)
+	peer, _ := ss.snapshot()
+	wires, err := ss.link.Encode(app)
+	if err != nil {
+		s.logf("encode: %v", err)
+		return
+	}
+	for _, w := range wires {
+		if s.cfg.CC && pacer.Pace(ss.link.PacingRate(), len(w), maxPaceWait) {
+			continue
+		}
+		if _, err := s.writeUDPTo(ss, w, peer); err != nil {
+			s.logf("write to peer: %v", err)
+			return
+		}
+	}
+}
+
+func (s *Server) closeSession(ss *serverSession) {
 	select {
 	case <-ss.done:
 	default:
@@ -994,12 +1562,131 @@ func (s *Server) closeUDPSession(ss *serverSession) {
 	for _, ip := range ss.inners() {
 		s.unregisterIP(ip, ss)
 	}
+	if ss.heir.Load() == nil {
+		if up := ss.upstream(); up != nil {
+			_ = up.Close()
+		}
+	}
+	s.current.CompareAndSwap(ss, nil)
+	if peer, _ := ss.snapshot(); peer != nil {
+		s.mu.Lock()
+		delete(s.hints, addrPortOf(peer))
+		s.mu.Unlock()
+	}
+}
+
+func (s *Server) closeUnheard(ss *serverSession) {
+	cur := s.current.Load()
+	s.mu.Lock()
+	var old []*serverSession
+	for id, o := range s.sessions {
+		if o != ss && o != cur {
+			delete(s.sessions, id)
+			old = append(old, o)
+		}
+	}
+	s.mu.Unlock()
+	for _, o := range old {
+		s.closeSession(o)
+	}
+}
+
+func (s *Server) heard(ss *serverSession) {
+	for {
+		cur := s.current.Load()
+		if cur == ss || (cur != nil && cur.born > ss.born) {
+			return
+		}
+		select {
+		case <-ss.done:
+			return
+		default:
+		}
+		if cur != nil {
+			s.follows(ss, cur)
+		}
+		if !s.current.CompareAndSwap(cur, ss) {
+			continue
+		}
+		select {
+		case <-ss.done:
+			s.current.CompareAndSwap(ss, nil)
+		default:
+		}
+		if cur != nil {
+			s.logf("session %d replaced by session %d", cur.link.ID(), ss.link.ID())
+			time.AfterFunc(replacedGrace, func() { s.drop(cur) })
+		}
+		return
+	}
+}
+
+func (s *Server) drop(ss *serverSession) {
+	s.mu.Lock()
+	mine := s.sessions[ss.link.ID()] == ss
+	if mine {
+		delete(s.sessions, ss.link.ID())
+	}
+	s.mu.Unlock()
+	if mine {
+		s.closeSession(ss)
+	}
+}
+
+func (s *Server) inPlaceOf(ss *serverSession, proof []byte) {
+	if len(proof) < 4 {
+		return
+	}
+	sid := binary.BigEndian.Uint32(proof)
+	s.mu.Lock()
+	old := s.sessions[sid]
+	s.mu.Unlock()
+	if old == nil || old == ss || old.key != ss.key || old.born > ss.born || !old.link.MovedTo(proof, ss.link.ID()) {
+		return
+	}
+	s.mu.Lock()
+	took := s.sessions[sid] == old && old.heir.CompareAndSwap(nil, ss)
+	s.mu.Unlock()
+	if !took {
+		return
+	}
+	oldUp := old.upstream()
+	ss.mu.Lock()
+	fresh := ss.up
+	ss.up = oldUp
+	ss.mu.Unlock()
+	if fresh != nil {
+		_ = fresh.Close()
+	}
+	s.follows(ss, old)
+	s.logf("session %d takes the place of session %d", ss.link.ID(), old.link.ID())
+	if !s.single {
+		time.AfterFunc(replacedGrace, func() { s.drop(old) })
+	}
+}
+
+func (s *Server) follows(ss, old *serverSession) {
+	if s.cfg.FEC.Enabled && ss.after.CompareAndSwap(nil, old) {
+		ss.link.InheritFEC(old.link)
+	}
+}
+
+func (s *Server) closeAllSessions() {
+	s.mu.Lock()
+	sessions := make([]*serverSession, 0, len(s.sessions))
+	for id, ss := range s.sessions {
+		delete(s.sessions, id)
+		sessions = append(sessions, ss)
+	}
+	s.mu.Unlock()
+	for _, ss := range sessions {
+		s.closeSession(ss)
+	}
 }
 
 func (s *Server) reaper(ctx context.Context) {
-	t := time.NewTicker(10 * time.Second)
+	t := time.NewTicker(s.cfg.idle() / 2)
 	defer t.Stop()
-	idle := s.cfg.idle()
 	for {
 		select {
 		case <-ctx.Done():
@@ -1007,18 +1694,35 @@ func (s *Server) reaper(ctx context.Context) {
 		case <-s.ctx.Done():
 			return
 		case now := <-t.C:
-			var expired []*serverSession
+			s.mu.Lock()
+			wires := append([]packetWire(nil), s.wires...)
+			s.mu.Unlock()
+			for _, w := range wires {
+				if set, ok := w.(*PortSet); ok {
+					set.prune(now)
+				}
+			}
+			cutoff := now.Add(-s.cfg.idle())
+			type expiredSession struct {
+				id uint32
+				ss *serverSession
+			}
+			var expired []expiredSession
 			s.mu.Lock()
 			for id, ss := range s.sessions {
-				_, last := ss.snapshot()
-				if now.Sub(last) > idle {
+				if n := ss.sent.Load(); n != ss.sentSeen {
+					ss.sentSeen = n
+					ss.touch(0, nil)
+				}
+				if _, last := ss.snapshot(); last.Before(cutoff) {
 					delete(s.sessions, id)
-					expired = append(expired, ss)
+					expired = append(expired, expiredSession{id, ss})
 				}
 			}
 			s.mu.Unlock()
-			for _, ss := range expired {
-				s.closeUDPSession(ss)
+			for _, item := range expired {
+				s.closeSession(item.ss)
+				s.logf("session %d reaped (idle)", item.id)
 			}
 		}
 	}
@@ -1026,7 +1730,50 @@ func (s *Server) reaper(ctx context.Context) {
 
 // ServeStreamConn serves one accepted TCP/TLS stream connection.
 func (s *Server) ServeStreamConn(ctx context.Context, conn net.Conn) {
-	sc := NewStreamConn(conn, maxDatagram)
+	defer conn.Close()
+	stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopCancel()
+	stopSrv := context.AfterFunc(s.ctx, func() { _ = conn.Close() })
+	defer stopSrv()
+	var (
+		sc   *StreamConn
+		sess *Session
+		sk   *serverKey
+	)
+	msgBuf := make([]byte, maxDatagram)
+	if s.cfg.lookTLS() {
+		if s.cfg.LookTarget != "" {
+			s.lookWatchOnce.Do(func() { go s.watchSite(s.ctx) })
+		}
+		tc, se, k, ok := s.acceptLook(conn)
+		if !ok {
+			return
+		}
+		sc, sess, sk = NewStreamConn(tc, maxDatagram), se, k
+	} else {
+		if err := conn.SetDeadline(time.Now().Add(streamHandshakeTimeout)); err != nil {
+			return
+		}
+		sc = NewStreamConn(conn, maxDatagram)
+		n, err := sc.ReadMsg(msgBuf)
+		if err != nil {
+			return
+		}
+		resp, se, k, err := s.keys.accept(msgBuf[:n], -1, conn.RemoteAddr(), s.logger)
+		if err != nil {
+			if n, due := s.keys.failed.count(time.Now()); due {
+				s.logf("%d stream handshake(s) did not complete, the latest from %v: %v", n, conn.RemoteAddr(), err)
+			}
+			if resp != nil {
+				_ = sc.WriteMsg(resp)
+			}
+			return
+		}
+		if err := sc.WriteMsg(resp); err != nil {
+			return
+		}
+		sess, sk = se, k
+	}
 	s.tcpMu.Lock()
 	s.tcpConns[sc] = struct{}{}
 	s.tcpMu.Unlock()
@@ -1036,29 +1783,10 @@ func (s *Server) ServeStreamConn(ctx context.Context, conn net.Conn) {
 		s.tcpMu.Unlock()
 		_ = sc.Close()
 	}()
-
-	stopCancel := context.AfterFunc(ctx, func() { _ = sc.Close() })
-	defer stopCancel()
-
-	if err := conn.SetDeadline(time.Now().Add(streamHandshakeTimeout)); err != nil {
-		return
-	}
-	msgBuf := make([]byte, maxDatagram)
-	n, err := sc.ReadMsg(msgBuf)
-	if err != nil {
-		return
-	}
-	resp, sess, sk, err := s.keys.accept(msgBuf[:n], -1, conn.RemoteAddr(), s.logger)
-	if err != nil {
-		if resp != nil {
-			_ = sc.WriteMsg(resp)
-		}
-		return
-	}
-	if err := sc.WriteMsg(resp); err != nil {
-		return
-	}
 	if err := conn.SetDeadline(time.Time{}); err != nil {
+		return
+	}
+	if s.handler == nil {
 		return
 	}
 	l, err := NewLink(sess, Window{}, MaxUDPPayload, PolicyAuto)
@@ -1066,7 +1794,6 @@ func (s *Server) ServeStreamConn(ctx context.Context, conn net.Conn) {
 		return
 	}
 	l.SetLossless()
-
 	done := make(chan struct{})
 	pulse := startStreamPulse(0, done, l, sc, func(time.Duration) { _ = sc.Close() })
 	var innerAddrs []netip.Addr
@@ -1096,7 +1823,6 @@ func (s *Server) ServeStreamConn(ctx context.Context, conn net.Conn) {
 			s.unregisterIP(ip, sc)
 		}
 	}()
-
 	for {
 		rn, err := sc.ReadMsg(msgBuf)
 		if err != nil {
@@ -1143,6 +1869,9 @@ func (s *Server) onStream(ctx context.Context, ss *serverSession, ev Event) {
 
 func (s *Server) onStreamRaw(ctx context.Context, ss *serverSession, token uint32, data []byte) {
 	if !s.cfg.Streams {
+		if up, ok := ss.upstream().(bareUpstream); ok {
+			up.bareUp(token, data)
+		}
 		return
 	}
 	k := streamKey{ss.key, token}
@@ -1154,6 +1883,18 @@ func (s *Server) onStreamRaw(ctx context.Context, ss *serverSession, token uint3
 	}
 	st.cur.Store(ss)
 	st.conn.Receive(data)
+}
+
+func (s *Server) streamReserve(st *serverStreams) func(n int) time.Time {
+	if s.cfg.MaxRate <= 0 {
+		return nil
+	}
+	s.rateOnce.Do(func() {
+		s.rateLine = &rateLine{rate: float64(s.cfg.MaxRate) / 8}
+	})
+	return func(n int) time.Time {
+		return s.rateLine.take(n + st.cur.Load().link.StreamOverhead())
+	}
 }
 
 func (s *Server) newServerStreams(ctx context.Context, k streamKey, ss *serverSession, token uint32) *serverStreams {
@@ -1175,15 +1916,20 @@ func (s *Server) newServerStreams(ctx context.Context, k streamKey, ss *serverSe
 		}
 	}
 	st.conn = rstream.New(rstream.Config{
-		Client:      false,
-		Send:        func(p []byte) error { return s.sendStream(st, token, p) },
-		SendBatch:   func(pkts [][]byte) error { return s.sendStreamBatch(st, token, pkts) },
-		MaxPacket:   func() int { return st.cur.Load().link.MaxStreamPayload() },
-		InitialRTT:  ss.link.MinRTT(),
-		Resume:      resume,
-		IdleTimeout: streamIdle,
-		TailRepair:  !s.cfg.NoTailRepair,
-		Logf:        s.logf,
+		Client:       false,
+		Send:         func(p []byte) error { return s.sendStream(st, token, p) },
+		SendBatch:    func(pkts [][]byte) error { return s.sendStreamBatch(st, token, pkts) },
+		MaxPacket:    func() int { return st.cur.Load().link.MaxStreamPayload() },
+		InitialRTT:   ss.link.MinRTT(),
+		Reserve:      s.streamReserve(st),
+		Arrived:      func() (uint64, uint64) { return st.cur.Load().link.Arrived() },
+		IdleTimeout:  streamIdle,
+		TailRepair:   !s.cfg.NoTailRepair,
+		StreamWindow: s.cfg.StreamWindow,
+		ConnWindow:   s.cfg.ConnWindow,
+		SendBuffer:   s.cfg.StreamSendBuffer,
+		Resume:       resume,
+		Logf:         s.logf,
 	})
 	s.streamConns[k] = st
 	s.sessionWg.Add(2)
@@ -1211,28 +1957,32 @@ func (s *Server) sendStream(st *serverStreams, token uint32, p []byte) error {
 	if sink == nil {
 		return net.ErrClosed
 	}
-	headroom := 0
-	if ss.key.obf != nil {
-		headroom = ObfsOverhead
-	}
+	// outbound wraps with Wrap, which allocates; EncodeStreamInto's headroom is
+	// only for in-place WrapInPlace. Keep the sealed packet at the slice start.
+	const headroom = 0
 	bp := s.txBufPool.Get().(*[]byte)
-	wire, path, err := ss.link.EncodeStreamInto(*bp, headroom, token, p)
+	wire, _, err := ss.link.EncodeStreamInto(*bp, headroom, token, p)
 	if err != nil {
 		s.txBufPool.Put(bp)
 		return err
 	}
 	*bp = wire[:0]
-	if ss.key.obf != nil {
-		wire = ss.key.obf.WrapInPlace(wire)
-	}
-	ss.touch(0, nil)
-	target := ss.pathAddr(path)
+	ss.sent.Add(1)
+	peer, _ := ss.snapshot()
+	wire, target := s.outbound(ss, wire, peer)
+	s.txBufPool.Put(bp)
 	if target == nil {
-		s.txBufPool.Put(bp)
 		return net.ErrClosed
 	}
-	_, err = sink.conn.WriteTo(wire, target)
-	s.txBufPool.Put(bp)
+	ua := asUDPAddr(target)
+	if ua == nil {
+		return net.ErrClosed
+	}
+	if bw, ok := sink.wire.(bareWriter); ok {
+		_, err = bw.writeBareToUDP(wire, ua)
+		return err
+	}
+	_, err = sink.wire.WriteToUDP(wire, ua)
 	return err
 }
 
@@ -1245,15 +1995,11 @@ func (s *Server) sendStreamBatch(st *serverStreams, token uint32, pkts [][]byte)
 	if sink == nil {
 		return net.ErrClosed
 	}
-	var addrs [MaxPaths]net.Addr
-	peer := ss.pathsSnapshot(time.Now(), &addrs)
+	peer, _ := ss.snapshot()
 	if peer == nil {
 		return net.ErrClosed
 	}
-	headroom := 0
-	if ss.key.obf != nil {
-		headroom = ObfsOverhead
-	}
+	const headroom = 0
 	sp := s.txSlabPool.Get().(*[]byte)
 	slab := *sp
 	est := len(pkts) * 1600
@@ -1273,7 +2019,7 @@ func (s *Server) sendStreamBatch(st *serverStreams, token uint32, pkts [][]byte)
 		if usedSlab {
 			dst = slab[off:off]
 		}
-		w, path, err := ss.link.EncodeStreamInto(dst, headroom, token, p)
+		w, _, err := ss.link.EncodeStreamInto(dst, headroom, token, p)
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err
@@ -1283,16 +2029,15 @@ func (s *Server) sendStreamBatch(st *serverStreams, token uint32, pkts [][]byte)
 		if usedSlab && len(w) > 0 && &w[0] == &slab[off] {
 			off += len(w)
 		}
-		if ss.key.obf != nil {
-			w = ss.key.obf.WrapInPlace(w)
-		}
-		target := addrs[path]
+		var target net.Addr
+		w, target = s.outbound(ss, w, peer)
 		if target == nil {
 			target = peer
 		}
 		wires = append(wires, w)
 		targets = append(targets, target)
 	}
+	ss.sent.Add(1)
 	if len(wires) == 0 {
 		*sp = slab[:0]
 		s.txSlabPool.Put(sp)
@@ -1309,8 +2054,8 @@ func (s *Server) sendStreamBatch(st *serverStreams, token uint32, pkts [][]byte)
 		if sink.batch != nil {
 			segment := st.conn.PacketLoss() < segmentMaxLoss
 			err := sink.batch.writeBatch(batch, curAddr, segment)
-			if rerr := sink.batch.takeRefusal(); rerr != nil && s.logger != nil {
-				s.logger.Debug("tsubasa: UDP GSO refused (", rerr, "), falling back to sendmmsg")
+			if rerr := sink.batch.takeRefusal(); rerr != nil {
+				s.logf("UDP segmentation offload refused (%v): sending stream packets one message each", rerr)
 			}
 			if err != nil {
 				*sp = slab[:0]
@@ -1318,8 +2063,21 @@ func (s *Server) sendStreamBatch(st *serverStreams, token uint32, pkts [][]byte)
 				return err
 			}
 		} else {
+			ua := asUDPAddr(curAddr)
+			if ua == nil {
+				*sp = slab[:0]
+				s.txSlabPool.Put(sp)
+				return net.ErrClosed
+			}
+			bw, _ := sink.wire.(bareWriter)
 			for _, w := range batch {
-				if _, err := sink.conn.WriteTo(w, curAddr); err != nil {
+				var err error
+				if bw != nil {
+					_, err = bw.writeBareToUDP(w, ua)
+				} else {
+					_, err = sink.wire.WriteToUDP(w, ua)
+				}
+				if err != nil {
 					*sp = slab[:0]
 					s.txSlabPool.Put(sp)
 					return err
@@ -1340,6 +2098,9 @@ func (s *Server) acceptStreams(ctx context.Context, k streamKey, st *serverStrea
 		str, err := st.conn.Accept(ctx)
 		if err != nil {
 			break
+		}
+		if s.handler == nil {
+			continue
 		}
 		ss := st.cur.Load()
 		peer, _ := ss.snapshot()

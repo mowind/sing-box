@@ -1,9 +1,13 @@
 package tsubasa
 
 import (
+	"bytes"
 	"context"
+	"fmt"
 	"net"
 	"net/netip"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -41,21 +45,27 @@ var (
 
 type ServerEndpoint struct {
 	endpointBase
-	ctx            context.Context
-	dnsRouter      adapter.DNSRouter
-	listener       *listener.Listener
-	tlsConfig      tls.ServerConfig
-	serveUDP       bool
-	serveTCP       bool
-	serveFakeTCP   bool
-	fakeTCPAddr    netip.AddrPort
-	workers        int
-	server         *tsubasa.Server
-	deviceOptions  *device.Options
-	device         device.Device
-	localAddresses []netip.Prefix
-	started        atomic.Bool
-	loopGroup      sync.WaitGroup
+	ctx             context.Context
+	dnsRouter       adapter.DNSRouter
+	listener        *listener.Listener
+	tlsConfig       tls.ServerConfig
+	serveUDP        bool
+	serveTCP        bool
+	serveFakeTCP    bool
+	fakeTCPAddr     netip.AddrPort
+	fakeTCPHost     string
+	listenHost      string
+	listenPortRange string
+	carryListen     string
+	carryPSK        []byte
+	cfg             tsubasa.Config
+	workers         int
+	server          *tsubasa.Server
+	deviceOptions   *device.Options
+	device          device.Device
+	localAddresses  []netip.Prefix
+	started         atomic.Bool
+	loopGroup       sync.WaitGroup
 }
 
 func NewServerEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.TsubasaServerEndpointOptions) (adapter.Endpoint, error) {
@@ -90,27 +100,48 @@ func NewServerEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 		}
 	}
 
-	var fakeTCPAddr netip.AddrPort
-	if serveFakeTCP {
-		listenIP := netip.IPv4Unspecified()
-		if options.Listen != nil {
-			listenIP = netip.Addr(*options.Listen).Unmap()
-			if listenIP == netip.IPv6Unspecified() {
-				listenIP = netip.IPv4Unspecified()
-			}
-		}
-		if !listenIP.Is4() {
-			return nil, E.New("tsubasa-server: faketcp transport requires an IPv4 listen address, got ", listenIP)
-		}
-		if options.ListenPort == 0 {
-			return nil, E.New("tsubasa-server: faketcp transport requires a non-zero listen_port")
-		}
-		fakeTCPAddr = netip.AddrPortFrom(listenIP, options.ListenPort)
-	}
-
-	cfg, _, _, err := buildBaseConfig(options.TsubasaEndpointOptions, logger)
+	listenHost, listenPortRange, fakeTCPHost, fakeTCPAddr, err := resolveServerListen(options, serveFakeTCP)
 	if err != nil {
 		return nil, err
+	}
+	if listenPortRange != "" && !serveUDP && !serveFakeTCP {
+		return nil, E.New("tsubasa-server: listen_port_range applies to the udp and faketcp transports")
+	}
+
+	cfg, _, _, err := buildBaseConfig("server", options.TsubasaEndpointOptions, logger)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Look != "" {
+		if options.TLS != nil && options.TLS.Enabled {
+			return nil, E.New("tsubasa-server: tls wraps the stream in a TLS of its own; with a look, the server opens as the look's site does")
+		}
+		if len(transports) != 1 {
+			return nil, fmt.Errorf("look = %q needs a single transport, got %s", cfg.Look, strings.Join(transports, ", "))
+		}
+		if err = validateLookTransport(cfg.Look, transports[0]); err != nil {
+			return nil, err
+		}
+		if cfg.Look == "tls" && options.CarryListen != "" {
+			return nil, E.New("tsubasa-server: carry_listen: look \"tls\" is for the TCP stream transport and for fake-TCP; over UDP the look is \"quic\"")
+		}
+	} else if options.LookTarget != "" {
+		return nil, E.New("tsubasa-server: a look's name or target without the look")
+	}
+	cfg.LookTarget = options.LookTarget
+	cfg.Transport = serverConfigTransport(serveUDP, serveFakeTCP)
+	var carryPSK []byte
+	if options.CarryListen != "" {
+		carryPSK, err = resolveCarryPSK(options.CarryPassword, options.CarryPSK)
+		if err != nil {
+			return nil, E.Cause(err, "tsubasa-server")
+		}
+		if carryPSK == nil {
+			return nil, E.New("tsubasa-server: carry_listen needs the password of the chain's last hop: carry_password or carry_psk")
+		}
+		if err = validateListenAddr(options.CarryListen); err != nil {
+			return nil, E.Cause(err, "tsubasa-server: carry_listen")
+		}
 	}
 	if options.Password != "" || options.PSK != "" {
 		cfg.PSK, err = resolvePSK(options.Password, options.PSK)
@@ -141,6 +172,42 @@ func NewServerEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 			Refuse:     user.Refuse,
 		})
 	}
+	if carryPSK != nil {
+		conflict := cfg.PSK != nil && bytes.Equal(cfg.PSK, carryPSK)
+		for _, peer := range cfg.Peers {
+			if bytes.Equal(peer.PSK, carryPSK) {
+				conflict = true
+				break
+			}
+		}
+		if conflict {
+			return nil, E.New("tsubasa-server: carry password is one of the server's own passwords: a relay that holds it could answer the server's clients in its place. Give the chain another")
+		}
+	}
+	warnPort := int(options.ListenPort)
+	if listenPortRange != "" {
+		if first, ok := listenPortFirst(listenPortRange); ok {
+			warnPort = first
+		}
+	}
+	warnAddrs := make([]string, 0, 2)
+	if serveUDP {
+		warnAddrs = append(warnAddrs, net.JoinHostPort(listenHost, strconv.Itoa(warnPort)))
+	}
+	if serveFakeTCP {
+		addr := net.JoinHostPort(fakeTCPHost, strconv.Itoa(warnPort))
+		if len(warnAddrs) == 0 || warnAddrs[0] != addr {
+			warnAddrs = append(warnAddrs, addr)
+		}
+	}
+	if len(warnAddrs) == 0 {
+		warnAddrs = append(warnAddrs, net.JoinHostPort(listenHost, strconv.Itoa(warnPort)))
+	}
+	for _, addr := range warnAddrs {
+		if w := tsubasa.ObfsWarning(cfg.Obfs || cfg.Look != "", addr); w != "" {
+			logger.Warn(w)
+		}
+	}
 
 	var tlsConfig tls.ServerConfig
 	if options.TLS != nil && options.TLS.Enabled {
@@ -162,15 +229,21 @@ func NewServerEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 			system:  options.System,
 			network: service.FromContext[adapter.NetworkManager](ctx),
 		},
-		ctx:            ctx,
-		dnsRouter:      service.FromContext[adapter.DNSRouter](ctx),
-		tlsConfig:      tlsConfig,
-		serveUDP:       serveUDP,
-		serveTCP:       serveTCP,
-		serveFakeTCP:   serveFakeTCP,
-		fakeTCPAddr:    fakeTCPAddr,
-		workers:        options.Workers,
-		localAddresses: options.Address,
+		ctx:             ctx,
+		dnsRouter:       service.FromContext[adapter.DNSRouter](ctx),
+		tlsConfig:       tlsConfig,
+		serveUDP:        serveUDP,
+		serveTCP:        serveTCP,
+		serveFakeTCP:    serveFakeTCP,
+		fakeTCPAddr:     fakeTCPAddr,
+		fakeTCPHost:     fakeTCPHost,
+		listenHost:      listenHost,
+		listenPortRange: listenPortRange,
+		carryListen:     options.CarryListen,
+		carryPSK:        carryPSK,
+		cfg:             cfg,
+		workers:         options.Workers,
+		localAddresses:  options.Address,
 	}
 	se.server, err = tsubasa.NewServer(tsubasa.ServerOptions{
 		Context: ctx,
@@ -232,53 +305,112 @@ func (s *ServerEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) e
 			return err
 		}
 		scope.Add(s.listener.Close)
-		var packetConns []net.PacketConn
+		var wires []tsubasa.PacketWire
 		if s.serveUDP {
-			workers := max(s.workers, 1)
-			if workers > 1 && !reusePortSupported {
-				s.logger.Warn("tsubasa-server: SO_REUSEPORT multi-worker UDP receive is only supported on Linux; falling back to 1 worker")
-				workers = 1
-			}
-			var listenCfg net.ListenConfig
-			if workers > 1 && reusePortSupported {
-				listenCfg.Control = reusePortControl
-			}
-			packetConn, err := s.listener.ListenUDPWithConfig(listenCfg)
-			if err != nil {
-				return err
-			}
-			scope.Add(packetConn.Close)
-			packetConns = append(packetConns, packetConn)
-			if workers > 1 && reusePortSupported {
-				localAddr := packetConn.LocalAddr().String()
-				udpNetwork := N.NetworkUDP
-				if ua, ok := packetConn.LocalAddr().(*net.UDPAddr); ok && ua.IP.To4() != nil {
-					udpNetwork = "udp4"
+			if s.listenPortRange != "" {
+				wire, werr := tsubasa.ListenWire(net.JoinHostPort(s.listenHost, s.listenPortRange), "udp", false)
+				if werr != nil {
+					return E.Cause(werr, "tsubasa-server: listen_port_range")
 				}
-				for i := 1; i < workers; i++ {
-					extra, perr := s.listener.ListenPacket(net.ListenConfig{Control: reusePortControl}, scope.Context(), udpNetwork, localAddr)
-					if perr != nil {
-						s.logger.Warn("tsubasa-server: extra SO_REUSEPORT worker ", i, " failed: ", perr)
-						break
+				scope.Add(wire.Close)
+				wires = append(wires, wire)
+			} else {
+				workers := max(s.workers, 1)
+				if workers > 1 && !reusePortSupported {
+					s.logger.Warn("tsubasa-server: SO_REUSEPORT multi-worker UDP receive is only supported on Linux; falling back to 1 worker")
+					workers = 1
+				}
+				var listenCfg net.ListenConfig
+				if workers > 1 && reusePortSupported {
+					listenCfg.Control = reusePortControl
+				}
+				packetConn, err := s.listener.ListenUDPWithConfig(listenCfg)
+				if err != nil {
+					return err
+				}
+				scope.Add(packetConn.Close)
+				udpConn, ok := packetConn.(*net.UDPConn)
+				if !ok {
+					return E.New("tsubasa-server: unexpected UDP listener type ", packetConn.LocalAddr())
+				}
+				wires = append(wires, udpConn)
+				if workers > 1 && reusePortSupported {
+					localAddr := packetConn.LocalAddr().String()
+					udpNetwork := N.NetworkUDP
+					if ua, ok := packetConn.LocalAddr().(*net.UDPAddr); ok && ua.IP.To4() != nil {
+						udpNetwork = "udp4"
 					}
-					scope.Add(extra.Close)
-					packetConns = append(packetConns, extra)
+					for i := 1; i < workers; i++ {
+						extra, perr := s.listener.ListenPacket(net.ListenConfig{Control: reusePortControl}, scope.Context(), udpNetwork, localAddr)
+						if perr != nil {
+							s.logger.Warn("tsubasa-server: extra SO_REUSEPORT worker ", i, " failed: ", perr)
+							break
+						}
+						scope.Add(extra.Close)
+						extraConn, ok := extra.(*net.UDPConn)
+						if !ok {
+							return E.New("tsubasa-server: unexpected UDP listener type ", extra.LocalAddr())
+						}
+						wires = append(wires, extraConn)
+					}
 				}
 			}
 		}
 		if s.serveFakeTCP {
-			ftConn, fterr := tsubasa.ListenFakeTCP(s.fakeTCPAddr)
-			if fterr != nil {
-				return fterr
+			addr := s.fakeTCPAddr.String()
+			if s.listenPortRange != "" {
+				addr = net.JoinHostPort(s.fakeTCPHost, s.listenPortRange)
 			}
-			scope.Add(ftConn.Close)
-			packetConns = append(packetConns, ftConn)
+			wire, werr := tsubasa.ListenWire(addr, "faketcp", false)
+			if werr != nil {
+				return E.Cause(werr, "tsubasa-server: faketcp listen")
+			}
+			scope.Add(wire.Close)
+			wires = append(wires, wire)
 		}
-		if len(packetConns) > 0 {
+		if len(wires) > 0 {
 			s.loopGroup.Add(1)
 			go func() {
 				defer s.loopGroup.Done()
-				_ = s.server.ServePacketConns(scope.Context(), packetConns)
+				_ = s.server.ServeWires(scope.Context(), wires...)
+			}()
+		}
+		if s.carryPSK != nil {
+			carryWire, cerr := tsubasa.ListenPorts(s.carryListen, false)
+			if cerr != nil {
+				return E.Cause(cerr, "tsubasa-server: carry_listen")
+			}
+			scope.Add(carryWire.Close)
+			cfgHop := s.cfg
+			cfgHop.PSK = s.carryPSK
+			cfgHop.Peers = nil
+			cfgHop.Streams = false
+			cfgHop.Transport = "udp"
+			carrier, innerWire := tsubasa.NewCarrier(scope.Context(), carryWire, cfgHop)
+			if carrier == nil {
+				return E.New("tsubasa-server: carry_listen: failed to create the carrier")
+			}
+			innerCfg := tsubasa.CarriedConfig(s.cfg)
+			innerCfg.MaxWire, _ = tsubasa.CarriedSizes(s.cfg.MaxWire)
+			innerServer, serr := tsubasa.NewServer(tsubasa.ServerOptions{
+				Context: scope.Context(),
+				Logger:  s.logger,
+				Config:  innerCfg,
+				Handler: s,
+			})
+			if serr != nil {
+				return serr
+			}
+			scope.Add(carrier.Close)
+			scope.Add(innerServer.Close)
+			s.loopGroup.Add(2)
+			go func() {
+				defer s.loopGroup.Done()
+				_ = carrier.ServeWires(scope.Context(), carryWire)
+			}()
+			go func() {
+				defer s.loopGroup.Done()
+				_ = innerServer.ServeWires(scope.Context(), innerWire)
 			}()
 		}
 		s.started.Store(true)

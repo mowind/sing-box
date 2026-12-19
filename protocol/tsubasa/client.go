@@ -2,6 +2,7 @@ package tsubasa
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"net/netip"
 	"slices"
@@ -98,9 +99,6 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 	if tlsServerName == "" && primaryServer.IsDomain() {
 		tlsServerName = primaryServer.Fqdn
 	}
-	if options.MTU == 0 {
-		options.MTU = tsubasa.DefaultMTU
-	}
 	localAddresses := []netip.Prefix(options.Address)
 	if len(localAddresses) == 0 {
 		localAddresses = []netip.Prefix{netip.MustParsePrefix("10.9.0.2/24")}
@@ -118,18 +116,55 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 		return nil, E.New("tsubasa-client: unknown transport: ", transportMode)
 	}
 
-	cfg, streamsTCP, streamsUDP, err := buildBaseConfig(options.TsubasaEndpointOptions, logger)
+	viaPSK, err := resolveViaPSK(options.Via, options.ViaPSK)
+	if err != nil {
+		return nil, E.Cause(err, "tsubasa-client")
+	}
+	if viaPSK != nil && transportMode == "tcp" {
+		return nil, E.New("tsubasa-client: via is a chain of relays, which carries datagrams: not over transport=tcp")
+	}
+	if options.MTU == 0 {
+		options.MTU = defaultClientMTU(viaPSK != nil, options.WireMTU)
+	}
+	cfg, streamsTCP, streamsUDP, err := buildBaseConfig("client", options.TsubasaEndpointOptions, logger)
 	if err != nil {
 		return nil, err
+	}
+	if cfg.Look != "" {
+		if options.TLS != nil && options.TLS.Enabled {
+			return nil, E.New("tsubasa-client: tls wraps the stream in a TLS of its own; with a look, the name to ask for goes in look_name alone")
+		}
+		if options.LookName == "" {
+			return nil, fmt.Errorf("look = %q needs look_name, the server name to ask for", cfg.Look)
+		}
+		if err = validateLookTransport(cfg.Look, transportMode); err != nil {
+			return nil, err
+		}
+	} else if options.LookName != "" {
+		return nil, E.New("tsubasa-client: a look's name or target without the look")
+	}
+	if options.Hop < 0 {
+		return nil, E.New("tsubasa-client: hop must not be negative")
 	}
 	cfg.PSK = psk
 	cfg.Paths = options.Paths
 	cfg.Failover = time.Duration(options.Failover)
 	cfg.Autotune = time.Duration(options.Autotune)
+	cfg.LookName = options.LookName
+	cfg.Hop = time.Duration(options.Hop)
+	cfg.Transport = clientConfigTransport(transportMode)
 	remoteIsDomain := options.ServerIsDomain() || slices.ContainsFunc(servers, func(s M.Socksaddr) bool { return s.IsDomain() })
-	allLoopback := slices.ContainsFunc(servers, func(s M.Socksaddr) bool { return !isLoopbackServer(s) }) == false
-	if transportMode != "tcp" && !cfg.Obfs && !allLoopback {
-		logger.Warn("tsubasa-client: obfs is disabled for non-loopback UDP transport")
+	obfsPrefix := ""
+	if options.Obfs != nil {
+		obfsPrefix = options.Obfs.Prefix
+	}
+	for _, serverAddr := range servers {
+		if w := tsubasa.ObfsWarning(cfg.Obfs || cfg.Look != "", serverAddr.String()); w != "" {
+			logger.Warn(w)
+		}
+		if w := tsubasa.FakeTCPWarning(cfg.Transport, cfg.Obfs, obfsPrefix, cfg.Look, serverAddr.String()); w != "" {
+			logger.Warn(w)
+		}
 	}
 
 	outboundDialer, err := dialer.NewWithOptions(dialer.Options{
@@ -193,6 +228,7 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 		Servers:        servers,
 		TLSConfig:      tlsConfig,
 		Transport:      transportMode,
+		ViaPSK:         viaPSK,
 		Config:         cfg,
 		Calibrate:      calibrate,
 		DiscoverMTU:    discoverMTU,

@@ -5767,12 +5767,23 @@
             "password": {
               "type": "string"
             },
+            "psk": {
+              "type": "string"
+            },
+            "servers": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/TsubasaServerOptions"
+              }
+            },
             "transport": {
               "type": "string",
               "enum": [
                 "udp",
                 "tcp",
-                "auto"
+                "auto",
+                "faketcp",
+                "faketcp-auto"
               ]
             },
             "tls": {
@@ -5814,6 +5825,35 @@
             },
             "report_interval": {
               "$ref": "#/$defs/Duration"
+            },
+            "autotune": {
+              "$ref": "#/$defs/Duration"
+            },
+            "max_rate": {
+              "type": "string"
+            },
+            "look": {
+              "type": "string",
+              "enum": [
+                "none",
+                "quic",
+                "tls"
+              ]
+            },
+            "look_name": {
+              "type": "string"
+            },
+            "hop": {
+              "$ref": "#/$defs/Duration"
+            },
+            "via": {
+              "type": "string"
+            },
+            "via_psk": {
+              "type": "string"
+            },
+            "cc": {
+              "$ref": "#/$defs/TsubasaCCOptions"
             }
           },
           "required": [
@@ -5951,6 +5991,9 @@
             "password": {
               "type": "string"
             },
+            "psk": {
+              "type": "string"
+            },
             "users": {
               "type": "array",
               "items": {
@@ -5963,7 +6006,8 @@
                   "type": "string",
                   "enum": [
                     "udp",
-                    "tcp"
+                    "tcp",
+                    "faketcp"
                   ]
                 },
                 {
@@ -5972,7 +6016,8 @@
                     "type": "string",
                     "enum": [
                       "udp",
-                      "tcp"
+                      "tcp",
+                      "faketcp"
                     ]
                   }
                 }
@@ -5996,6 +6041,38 @@
             },
             "idle_timeout": {
               "$ref": "#/$defs/Duration"
+            },
+            "workers": {
+              "type": "integer"
+            },
+            "max_rate": {
+              "type": "string"
+            },
+            "look": {
+              "type": "string",
+              "enum": [
+                "none",
+                "quic",
+                "tls"
+              ]
+            },
+            "look_target": {
+              "type": "string"
+            },
+            "carry_listen": {
+              "type": "string"
+            },
+            "carry_password": {
+              "type": "string"
+            },
+            "carry_psk": {
+              "type": "string"
+            },
+            "listen_port_range": {
+              "type": "string"
+            },
+            "cc": {
+              "$ref": "#/$defs/TsubasaCCOptions"
             }
           },
           "required": [
@@ -18809,6 +18886,21 @@
       },
       "additionalProperties": false
     },
+    "TsubasaCCOptions": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "delta": {
+          "type": "number"
+        },
+        "compete": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
     "TsubasaFECOptions": {
       "type": "object",
       "properties": {
@@ -18870,6 +18962,23 @@
       },
       "additionalProperties": false
     },
+    "TsubasaServerOptions": {
+      "type": "object",
+      "properties": {
+        "server": {
+          "type": "string"
+        },
+        "server_port": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 65535
+        }
+      },
+      "required": [
+        "server"
+      ],
+      "additionalProperties": false
+    },
     "TsubasaServerUser": {
       "type": "object",
       "properties": {
@@ -18877,6 +18986,9 @@
           "type": "string"
         },
         "password": {
+          "type": "string"
+        },
+        "psk": {
           "type": "string"
         },
         "address": {
@@ -18891,6 +19003,9 @@
               }
             }
           ]
+        },
+        "refuse": {
+          "type": "string"
         }
       },
       "additionalProperties": false

@@ -56,6 +56,8 @@ type TsubasaEndpointOptions struct {
 	Window       string                 `json:"window,omitempty"`
 	Policy       string                 `json:"policy,omitempty" enum:"auto,padup,split"`
 	DisablePQ    bool                   `json:"disable_pq,omitempty"`
+	MaxRate      string                 `json:"max_rate,omitempty"`
+	Look         string                 `json:"look,omitempty" enum:"none,quic,tls"`
 }
 
 type TsubasaClientEndpointOptions struct {
@@ -63,20 +65,24 @@ type TsubasaClientEndpointOptions struct {
 	ServerOptions
 	Servers []ServerOptions `json:"servers,omitempty"`
 	TsubasaEndpointOptions
-	Password string `json:"password,omitempty"`
-	PSK      string `json:"psk,omitempty"`
+	Password  string `json:"password,omitempty"`
+	PSK       string `json:"psk,omitempty"`
 	Transport string `json:"transport,omitempty" enum:"udp,tcp,auto,faketcp,faketcp-auto"`
 	OutboundTLSOptionsContainer
-	Address     badoption.Listable[netip.Prefix] `json:"address,omitempty"`
-	Paths       int                              `json:"paths,omitempty"`
-	Calibrate   *bool                            `json:"calibrate,omitempty"`
-	DiscoverMTU *bool                            `json:"discover_mtu,omitempty"`
-	Keepalive   badoption.Duration               `json:"keepalive,omitempty"`
-	Failover    badoption.Duration               `json:"failover,omitempty"`
+	Address        badoption.Listable[netip.Prefix] `json:"address,omitempty"`
+	Paths          int                              `json:"paths,omitempty"`
+	Calibrate      *bool                            `json:"calibrate,omitempty"`
+	DiscoverMTU    *bool                            `json:"discover_mtu,omitempty"`
+	Keepalive      badoption.Duration               `json:"keepalive,omitempty"`
+	Failover       badoption.Duration               `json:"failover,omitempty"`
 	UDPTimeout     badoption.Duration               `json:"udp_timeout,omitempty"`
 	OnDemand       bool                             `json:"on_demand,omitempty"`
 	ReportInterval badoption.Duration               `json:"report_interval,omitempty"`
 	Autotune       badoption.Duration               `json:"autotune,omitempty"`
+	LookName       string                           `json:"look_name,omitempty"`
+	Hop            badoption.Duration               `json:"hop,omitempty"`
+	Via            string                           `json:"via,omitempty"`
+	ViaPSK         string                           `json:"via_psk,omitempty"`
 }
 
 type TsubasaServerUser struct {
@@ -95,7 +101,12 @@ type TsubasaServerEndpointOptions struct {
 	Users     []TsubasaServerUser        `json:"users,omitempty"`
 	Transport badoption.Listable[string] `json:"transport,omitempty" enum:"udp,tcp,faketcp"`
 	InboundTLSOptionsContainer
-	Address     badoption.Listable[netip.Prefix] `json:"address"`
-	IdleTimeout badoption.Duration               `json:"idle_timeout,omitempty"`
-	Workers     int                              `json:"workers,omitempty"`
+	Address         badoption.Listable[netip.Prefix] `json:"address"`
+	IdleTimeout     badoption.Duration               `json:"idle_timeout,omitempty"`
+	Workers         int                              `json:"workers,omitempty"`
+	LookTarget      string                           `json:"look_target,omitempty"`
+	CarryListen     string                           `json:"carry_listen,omitempty"`
+	CarryPassword   string                           `json:"carry_password,omitempty"`
+	CarryPSK        string                           `json:"carry_psk,omitempty"`
+	ListenPortRange string                           `json:"listen_port_range,omitempty"`
 }

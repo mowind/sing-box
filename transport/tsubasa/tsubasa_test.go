@@ -109,8 +109,8 @@ func TestHandshakeSealOpenReplayAndMultiResponder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(hello) != HSPadTo || !IsInit(hello) {
-		t.Fatalf("unexpected hello size %d", len(hello))
+	if len(hello) < HSPadTo || len(hello) > HSMax || !IsInit(hello) {
+		t.Fatalf("unexpected hello size %d, want %d..%d", len(hello), HSPadTo, HSMax)
 	}
 
 	resp := NewMultiResponder([][]byte{psk1, psk2})
@@ -832,14 +832,14 @@ func TestResidualLossWindow(t *testing.T) {
 	}
 
 	st := ClientStatus{
-		Ready:              true,
-		Transport:          "udp",
-		RTT:                25 * time.Millisecond,
-		ResidualLoss:       0.002,
-		ResidualLossValid:  true,
-		RecoveredRatio:     0.048,
-		UplinkLoss:         0.01,
-		UplinkLossValid:    true,
+		Ready:             true,
+		Transport:         "udp",
+		RTT:               25 * time.Millisecond,
+		ResidualLoss:      0.002,
+		ResidualLossValid: true,
+		RecoveredRatio:    0.048,
+		UplinkLoss:        0.01,
+		UplinkLossValid:   true,
 		Link: LinkStats{
 			Delivered:      100,
 			Recovered:      5,

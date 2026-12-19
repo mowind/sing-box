@@ -46,6 +46,8 @@ const (
 	EventKeepalive
 	EventReply
 	EventStream
+	EventPortsAsk
+	EventPorts
 )
 
 type HopStatus struct {
@@ -72,6 +74,9 @@ type Event struct {
 	Nacks      []NackEntry
 	Reply      [][]byte
 	Token      uint32
+	InPlaceOf  []byte
+	Ports      []uint16
+	Carry      int
 }
 
 type pathState struct {
@@ -82,6 +87,9 @@ type pathState struct {
 	pkts   uint64
 	bytes  uint64
 	owed   bool
+	in     Tally
+	dataAt time.Time
+	born   time.Time
 }
 
 type HARQConfig struct {
@@ -118,9 +126,13 @@ type Link struct {
 	maxGen         int
 	redundancy     int
 	pendingRepairs []repairItem
+	sinceFlush     int
+	perFlush       float64
 
 	embedFEC  atomic.Bool
 	egressPPM atomic.Int64
+	rest      atomic.Bool
+	wide      atomic.Bool
 
 	harqOn     bool
 	harq       HARQConfig
@@ -130,15 +142,21 @@ type Link struct {
 	nacks      map[uint32]nackState
 	nNacks     atomic.Uint64
 	nAnswered  atomic.Uint64
+	symbolsIn  atomic.Uint64
 
 	paths  [MaxPaths]*pathState
 	ps     pathSet
 	acksOn atomic.Bool
+	timed  atomic.Bool
 	epoch  time.Time
+	hsRTT  atomic.Int64
 	rmu    sync.Mutex
+	useGot atomic.Uint64
+	useOf  atomic.Uint64
 
 	nDelivered     atomic.Uint64
 	nRecovered     atomic.Uint64
+	nRebuilt       atomic.Uint64
 	nGensSealed    atomic.Uint64
 	nSourcesSealed atomic.Uint64
 	nRepairsMade   atomic.Uint64
@@ -175,10 +193,10 @@ func NewLink(sess *Session, win Window, maxWire int, policy Policy) (*Link, erro
 		epoch:       time.Now(),
 	}
 	for i := range l.paths {
-		l.paths[i] = &pathState{est: NewEstimator(), copa: NewCopa(0.5)}
+		l.paths[i] = &pathState{est: NewAt(l.epoch), copa: NewCopa(0.5), born: l.epoch}
 	}
 	l.ps.init()
-	if sess.Has(CapPQ) {
+	if sess.Has(CapPQ) && !sess.Upgraded() {
 		l.pq = &pqState{}
 	}
 	return l, nil
@@ -365,12 +383,34 @@ func (l *Link) SetEgressLoss(ppm int) {
 	l.egressPPM.Store(int64(ppm))
 }
 
+// InheritFEC takes from old what old's peer last asked of it: the repairs to a
+// generation, whether to rest, and the loss of its egress. It is for a session
+// made in old's place, to the same peer over the same path, which would
+// otherwise send with the least until its peer had counted enough of it to
+// ask again: up to an adapt interval of a lossy path with one repair to a
+// generation.
+func (l *Link) InheritFEC(old *Link) {
+	old.mu.Lock()
+	r := old.redundancy
+	old.mu.Unlock()
+	l.SetRedundancy(r)
+	l.SetEgressLoss(int(old.egressPPM.Load()))
+	l.rest.Store(old.rest.Load())
+	l.wide.Store(old.wide.Load())
+}
+
 func (l *Link) seal(pl []byte) []byte {
 	return l.sealOn(l.ps.pick(), pl)
 }
 
 func (l *Link) sealOn(path uint8, pl []byte) []byte {
 	wire := l.sess.SealPath(path, pl)
+	if !l.timed.Load() {
+		// No report has come of what this end sends, and none is expected:
+		// a record of when each packet went would be kept for nobody, at a
+		// clock read a packet. The first report to come begins it.
+		return wire
+	}
 	now := time.Now()
 	l.paths[path].est.OnSend(binary.BigEndian.Uint64(wire[4:12]), len(wire), now)
 	if len(pl) > 0 && FrameType(pl[0]) != TypeAck {
@@ -409,7 +449,12 @@ func (l *Link) slowestRTT() time.Duration {
 	return m
 }
 
-func (l *Link) EnableAcks() { l.acksOn.Store(true) }
+// Secured reports whether the session is under the keys of the post-quantum
+// exchange: after that exchange, or from the start on a session of the hybrid
+// handshake.
+func (l *Link) Secured() bool { return l.sess.Upgraded() }
+
+func (l *Link) EnableAcks() { l.acksOn.Store(true); l.timed.Store(true) }
 
 func (l *Link) Received() bool {
 	l.rmu.Lock()
@@ -458,7 +503,7 @@ func (l *Link) Encode(app []byte) ([][]byte, error) {
 	if l.PQPending() {
 		return nil, ErrNotReady
 	}
-	if l.ps.multi.Load() {
+	if l.ps.watched() {
 		l.ps.lastData.Store(time.Now().UnixNano())
 	}
 	l.pmu.RLock()
@@ -476,6 +521,33 @@ func (l *Link) Encode(app []byte) ([][]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	limit := 0 // the generation's size, when it is not the usual one
+	if fecOn {
+		l.mu.Lock()
+		l.sinceFlush += len(inners)
+		if l.wide.Load() {
+			// The path has lost nothing for long, and the peer has said so.
+			// An end that sends busyAt packets and more in a flush interval
+			// makes its generations as large as the interval fills, up to
+			// wideGen, with the repairs asked for: one packet in a hundred
+			// of a full stream, not one in sixteen; and the packet that is
+			// lost after all is rebuilt within the interval, before the far
+			// end's resequencing gives it up, so that a TCP inside never
+			// learns of it. An end that sends less keeps to its generations;
+			// or, asked to rest, sends its datagrams as it would with no
+			// error correction at all, a repair being a large part of the
+			// little it sends. (Sent as the sources of generations that get
+			// no repair, they could not be told complete at the far end,
+			// which then asked for a repair of every one of them: more on the
+			// wire than the repair it had been spared.)
+			if l.perFlush >= busyAt {
+				limit = max(wideGen, l.maxGen)
+			} else if l.rest.Load() {
+				fecOn = l.enc.Pending() > 0
+			}
+		}
+		l.mu.Unlock()
+	}
 	if !fecOn {
 		out := make([][]byte, len(inners))
 		for i, f := range inners {
@@ -486,6 +558,9 @@ func (l *Link) Encode(app []byte) ([][]byte, error) {
 
 	out := make([][]byte, 0, len(inners)+1)
 	l.mu.Lock()
+	if limit == 0 {
+		limit = l.maxGen
+	}
 	for _, f := range inners {
 		gen, idx := l.enc.AddSource(f)
 		if w, ok := l.tryEmbedLocked(gen, uint16(idx), f, p, base, obfsOv); ok {
@@ -493,7 +568,7 @@ func (l *Link) Encode(app []byte) ([][]byte, error) {
 		} else {
 			out = append(out, l.seal(BuildFecDataFrame(gen, uint16(idx), f)))
 		}
-		if l.enc.Pending() >= l.maxGen {
+		if l.enc.Pending() >= limit {
 			out = append(out, l.dispatchRepairsLocked(l.closeGenLocked(), p.Win)...)
 		}
 	}
@@ -501,7 +576,53 @@ func (l *Link) Encode(app []byte) ([][]byte, error) {
 	return out, nil
 }
 
+// wideGen is the most sources a generation takes while the peer lets this end
+// widen: the path is clean, the one repair is for the odd packet, and the
+// generation is as large as a flush interval fills. More would save little
+// (a repair in 128 is under one in a hundred) and leave two losses in one
+// generation likelier.
+const wideGen = 128
+
+// busyAt is how many packets in a flush interval make an end widen its
+// generations, and a resting end keep its repairs: from there on one repair
+// to the interval is a sixteenth of what is sent or less, what a full
+// generation of the usual size has always cost.
+const busyAt = 16
+
 func (l *Link) Has(c Caps) bool { return l.sess.Has(c) }
+
+// PeerAnnounced reports whether the peer announced any capability in c.
+func (l *Link) PeerAnnounced(c Caps) bool { return l.sess.PeerAnnounced(c) }
+
+// Rebuilt counts the peer's packets that never arrived and were rebuilt from
+// repairs. It only grows.
+func (l *Link) Rebuilt() uint64 { return l.nRebuilt.Load() }
+
+// Arrived is the session's count of the peer's packets: how many arrived, of
+// how many the peer had sent by the highest of them (crypto.Session.Arrived).
+//
+// With several paths it is the count on the paths the peer's traffic comes
+// by, from when there were several. The others carry keepalives, and are the
+// others because they lose more: a keepalive lost on a path that carries
+// nothing is not a loss of the session's traffic, and counted as one it kept
+// a session on a clean path from ever being told so. The count begins again
+// from nothing at that moment, which those who read it take for a new
+// session's.
+func (l *Link) Arrived() (got, of uint64) {
+	if l.ps.watched() {
+		return l.useGot.Load(), l.useOf.Load()
+	}
+	return l.sess.Arrived()
+}
+
+// SetHandshakeRTT notes the round trip the handshake that made the session
+// took; HandshakeRTT gives it back, 0 at the end that answered. It is the
+// one round trip a session knows of when it measures none (MinRTT needs the
+// acknowledgements of -cc or the measurements).
+func (l *Link) SetHandshakeRTT(d time.Duration) { l.hsRTT.Store(int64(d)) }
+
+// HandshakeRTT is the round trip of the session's handshake, if this end made it.
+func (l *Link) HandshakeRTT() time.Duration { return time.Duration(l.hsRTT.Load()) }
 
 func (l *Link) streamParams() SizingParams {
 	l.pmu.RLock()
@@ -511,6 +632,12 @@ func (l *Link) streamParams() SizingParams {
 	l.pmu.RUnlock()
 	p.DataHdr = StreamHdr
 	return p
+}
+
+// StreamOverhead is what the datagram of a stream-layer packet adds to it.
+func (l *Link) StreamOverhead() int {
+	p := l.streamParams()
+	return p.Overhead + StreamHdr
 }
 
 func (l *Link) MaxStreamPayload() int {
@@ -557,13 +684,15 @@ func (l *Link) EncodeStreamInto(dst []byte, headroom int, token uint32, pkt []by
 		clear(inner[StreamHdr+len(pkt):])
 	}
 	now := time.Now()
-	if l.ps.multi.Load() {
+	if l.ps.watched() {
 		l.ps.lastData.Store(now.UnixNano())
 	}
 	path := l.ps.pickSteady()
 	sealed, ctr := l.sess.SealPathInPlace(out[headroom:], path, padTo)
-	l.paths[path].est.OnSend(ctr, len(sealed), now)
-	l.ps.noteSend(path, now)
+	if l.timed.Load() {
+		l.paths[path].est.OnSend(ctr, len(sealed), now)
+		l.ps.noteSend(path, now)
+	}
 	return out[:total], path, nil
 }
 
@@ -629,6 +758,8 @@ func (l *Link) Flush() [][]byte {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.perFlush += (float64(l.sinceFlush) - l.perFlush) / 4 // over the last few intervals
+	l.sinceFlush = 0
 	if l.harqOn {
 		l.enc.Expire()
 	}
@@ -739,6 +870,48 @@ func (l *Link) EncodeFecCfg(redundancy, lossPPM int) []byte {
 	return l.seal(BuildFecCfgFrame(u16Clamp(redundancy), lossPPMToQ16(lossPPM), flags, 0))
 }
 
+// EncodeFecWide is EncodeFecCfg on a path that has lost nothing for long:
+// the peer may widen its generations (Encode).
+func (l *Link) EncodeFecWide(redundancy, lossPPM int) []byte {
+	flags := FecCfgWide
+	if l.harqOn {
+		flags |= FecCfgHARQ
+	}
+	return l.seal(BuildFecCfgFrame(u16Clamp(redundancy), lossPPMToQ16(lossPPM), flags, 0))
+}
+
+// EncodeFecRest seals a FECCFG that asks the peer to rest, until a FECCFG
+// without the flag: to send repairs only where they cost little (Encode).
+// redundancy is what a peer that predates the flag is left sending.
+func (l *Link) EncodeFecRest(redundancy int) []byte {
+	flags := FecCfgRest
+	if l.harqOn {
+		flags |= FecCfgHARQ
+	}
+	return l.seal(BuildFecCfgFrame(u16Clamp(redundancy), 0, flags, 0))
+}
+
+// EncodeFecKeep seals the FECCFG of an end that has counted nothing of its
+// peer's on this session yet: it says whether this end answers NACKs, ends a
+// rest, and leaves the peer sending the repairs it sends -- which, on a
+// session made in place of another, are those the other was asked for
+// (InheritFEC) -- unless that is fewer than least, the fewest this end will
+// have. wide says the path has earned wider generations all the same (a
+// session in place of another). A peer that predates the flag sends least.
+func (l *Link) EncodeFecKeep(least int, wide bool) []byte {
+	flags := FecCfgKeep
+	if wide {
+		flags |= FecCfgWide
+	}
+	if l.harqOn {
+		flags |= FecCfgHARQ
+	}
+	return l.seal(BuildFecCfgFrame(u16Clamp(least), 0, flags, 0))
+}
+
+// Resting says whether the peer has asked this end to rest for now.
+func (l *Link) Resting() bool { return l.rest.Load() }
+
 func (l *Link) SegmentStatus() HopStatus {
 	return HopStatus{
 		Hop:    0,
@@ -808,6 +981,10 @@ func (l *Link) Loss() float64 {
 	}
 	return l.dec.Loss()
 }
+
+// SymbolsArrived counts the FEC symbols received from the peer: sources and
+// repairs, a source-and-repair frame as two.
+func (l *Link) SymbolsArrived() uint64 { return l.symbolsIn.Load() }
 
 func (l *Link) InboundLossSample() (loss float64, symbols int) {
 	if l.dec == nil {
@@ -972,14 +1149,25 @@ func (l *Link) sealNack(entries []NackEntry) []byte {
 	return l.seal(pl)
 }
 
+// Decode authenticates one wire datagram and returns the resulting events.
 func (l *Link) Decode(wire []byte) ([]Event, error) {
-	evs, _, err := l.DecodeOn(wire)
+	evs, _, err := l.decode(wire)
 	return evs, err
 }
 
-func (l *Link) DecodeOn(wire []byte) ([]Event, uint8, error) {
+// DecodeOn is Decode that also says which path the datagram came on, and
+// whether it is the newest to have come on that path: where a path's packets
+// come from is taken from the newest, so that one that was overtaken on the
+// way does not move the path back to a flow it has left.
+func (l *Link) DecodeOn(wire []byte) (evs []Event, path uint8, newest bool, err error) {
 	evs, pk, err := l.decode(wire)
-	return evs, pk.Path, err
+	return evs, pk.Path, pk.newest, err
+}
+
+// arrival is what decode learned of a datagram besides its events.
+type arrival struct {
+	PacketMeta
+	newest bool // no later packet of its path had arrived
 }
 
 // DecodeOnInto decrypts wire into caller-owned rxBuf without holding l.decodeMu
@@ -992,20 +1180,20 @@ func (l *Link) DecodeOnInto(rxBuf, wire []byte, now time.Time, onStream func(tok
 	}
 	pl, pk, err := l.sess.OpenPacketInto(dst, wire)
 	if err != nil {
-		if l.diag != nil {
-			if errors.Is(err, ErrReplay) {
-				l.diag.Replay(false)
-			} else if errors.Is(err, ErrReplayTooOld) {
-				l.diag.Replay(true)
-			}
+		if l.diag != nil && errors.Is(err, ErrReplay) {
+			// Refused by the anti-replay window after authenticating. A too-old
+			// refusal is a packet that did arrive, only later than the window
+			// remembers; it is lost all the same, but the fix is the window, not
+			// the code, so it must not hide inside the channel-loss figure.
+			l.diag.Replay(errors.Is(err, ErrReplayTooOld))
 		}
 		return nil, pk.Path, rxBuf, err
 	}
-	evs, err := l.postOpen(wire, pk, pl, now, onStream, true)
+	evs, _, err := l.postOpen(wire, pk, pl, now, onStream, true)
 	return evs, pk.Path, pl, err
 }
 
-func (l *Link) decode(wire []byte) ([]Event, PacketMeta, error) {
+func (l *Link) decode(wire []byte) ([]Event, arrival, error) {
 	l.decodeMu.Lock()
 	defer l.decodeMu.Unlock()
 	var dst []byte
@@ -1013,77 +1201,102 @@ func (l *Link) decode(wire []byte) ([]Event, PacketMeta, error) {
 		dst = l.rxBuf[:0]
 	}
 	pl, pk, err := l.sess.OpenPacketInto(dst, wire)
+	arr := arrival{PacketMeta: pk}
 	if err != nil {
-		if l.diag != nil {
-			if errors.Is(err, ErrReplay) {
-				l.diag.Replay(false)
-			} else if errors.Is(err, ErrReplayTooOld) {
-				l.diag.Replay(true)
-			}
+		if l.diag != nil && errors.Is(err, ErrReplay) {
+			l.diag.Replay(errors.Is(err, ErrReplayTooOld))
 		}
-		return nil, pk, err
+		return nil, arr, err
 	}
 	l.rxBuf = pl
-	evs, err := l.postOpen(wire, pk, pl, time.Time{}, nil, false)
-	return evs, pk, err
+	evs, newest, err := l.postOpen(wire, pk, pl, time.Time{}, nil, false)
+	arr.newest = newest
+	return evs, arr, err
 }
 
-func (l *Link) postOpen(wire []byte, pk PacketMeta, pl []byte, now time.Time, onStream func(token uint32, data []byte), lockRoute bool) ([]Event, error) {
+func (l *Link) postOpen(wire []byte, pk PacketMeta, pl []byte, now time.Time, onStream func(token uint32, data []byte), lockRoute bool) ([]Event, bool, error) {
 	f, perr := ParseFrame(pl)
 	if l.pq != nil {
 		isKEM := perr == nil && f.Type == TypeKEM
 		if isKEM != !pk.Upgraded {
-			return nil, ErrFirstKeys
+			return nil, false, ErrFirstKeys
 		}
 		if isKEM {
 			if reply := l.pqHandle(f); len(reply) > 0 {
-				return []Event{{Type: EventReply, Reply: reply}}, nil
+				return []Event{{Type: EventReply, Reply: reply}}, false, nil
 			}
-			return nil, nil
+			return nil, false, nil
 		}
 		l.pq.confirm()
 	}
+	newest := false
 	if len(wire) >= 12 {
 		if now.IsZero() {
 			now = time.Now()
 		}
 		ctr := binary.BigEndian.Uint64(wire[4:12])
+		traffic := false
+		if perr == nil {
+			switch f.Type {
+			case TypeData, TypeFrag, TypeFecData, TypeFecDataR, TypeFecRepair, TypeStream:
+				traffic = true
+			}
+		}
 		l.rmu.Lock()
 		p := l.paths[pk.Path]
+		ahead := uint64(0) // how many numbers the path's highest moved on by
 		if p.pkts == 0 || ctr > p.high {
+			ahead = 1
+			if p.pkts > 0 {
+				ahead = ParseCounter(ctr).Number - ParseCounter(p.high).Number
+			}
 			p.high, p.highAt = ctr, now
+			newest = true
 		}
 		p.pkts++
 		p.bytes += uint64(len(wire))
 		if perr != nil || f.Type != TypeAck {
 			p.owed = true
 		}
+		multi := l.ps.watched()
+		if multi {
+			p.in.Add(ParseCounter(p.high).Number, p.pkts, now)
+			if traffic {
+				p.dataAt = now
+			}
+			if !p.dataAt.IsZero() && now.Sub(p.dataAt) < busyFor {
+				// A path the peer's traffic comes by: what arrives on it, and
+				// what does not, is what Arrived counts.
+				l.useGot.Add(1)
+				l.useOf.Add(ahead)
+			}
+		}
 		l.rmu.Unlock()
 		if l.diag != nil && pk.Path == 0 {
 			l.diag.Wire(pk.Number)
 		}
 		l.pathHeard(pk.Path)
-		if perr == nil && l.ps.multi.Load() {
-			switch f.Type {
-			case TypeData, TypeFrag, TypeFecData, TypeFecDataR, TypeFecRepair, TypeStream:
-				l.ps.lastData.Store(now.UnixNano())
-			}
+		if traffic && multi {
+			// The peer's traffic makes this a link in use as much as this end's
+			// own does: what this end sends back for it -- repairs, requests for
+			// repairs, how much redundancy to add -- should go on good paths too.
+			l.ps.lastData.Store(now.UnixNano())
 		}
 	}
 	if perr != nil {
-		return nil, perr
+		return nil, newest, perr
 	}
 	if f.Type == TypeStream && onStream != nil {
 		onStream(f.Token, append([]byte(nil), f.Data...))
-		return nil, nil
+		return nil, newest, nil
 	}
 	if lockRoute {
 		l.decodeMu.Lock()
 		evs := l.route(f)
 		l.decodeMu.Unlock()
-		return evs, nil
+		return evs, newest, nil
 	}
-	return l.route(f), nil
+	return l.route(f), newest, nil
 }
 
 func (l *Link) route(f Frame) []Event {
@@ -1100,6 +1313,18 @@ func (l *Link) route(f Frame) []Event {
 		return []Event{{Type: EventShapeCfg, Win: Window{Lo: int(f.WinLo), Hi: int(f.WinHi)}, MaxWire: int(f.MaxWire)}}
 	case TypeFecCfg:
 		l.peerHARQ.Store(f.FecFlags&FecCfgHARQ != 0)
+		l.rest.Store(f.FecFlags&FecCfgRest != 0)
+		l.wide.Store(f.FecFlags&(FecCfgRest|FecCfgWide) != 0)
+		if f.FecFlags&FecCfgKeep != 0 {
+			// The peer has counted nothing: what was asked before stands, if
+			// it is no less than the least the peer will have.
+			l.mu.Lock()
+			if l.redundancy < int(f.Redundancy) {
+				l.redundancy = min(int(f.Redundancy), l.maxGen)
+			}
+			l.mu.Unlock()
+			return nil
+		}
 		return []Event{{Type: EventFecCfg, Redundancy: int(f.Redundancy), LossPPM: lossQ16ToPPM(f.FecLossQ16)}}
 	case TypeNack:
 		return []Event{{Type: EventNack, Nacks: f.Nacks}}
@@ -1116,6 +1341,7 @@ func (l *Link) route(f Frame) []Event {
 			return nil
 		}
 		now := time.Now()
+		l.timed.Store(true)
 		p := l.paths[f.Ack.Path]
 		l.pathReporting(f.Ack.Path, now)
 		sample := p.est.OnAck(AckSample{
@@ -1136,7 +1362,19 @@ func (l *Link) route(f Frame) []Event {
 		l.pathAcked(f.Ack.Path, now)
 		return nil
 	case TypeKeepalive:
-		return []Event{{Type: EventKeepalive}}
+		ev := Event{Type: EventKeepalive}
+		switch f.Keep {
+		case KeepInPlace:
+			ev.InPlaceOf = f.Data
+		case KeepMoved:
+			ev.Token = f.Token
+		}
+		return []Event{ev}
+	case TypePorts:
+		if f.Ports == nil {
+			return []Event{{Type: EventPortsAsk, Carry: int(f.Carry)}}
+		}
+		return []Event{{Type: EventPorts, Ports: f.Ports}}
 	case TypeStream:
 		return []Event{{Type: EventStream, Data: append([]byte(nil), f.Data...), Token: f.Token}}
 	case TypeFecData:
@@ -1152,6 +1390,7 @@ func (l *Link) route(f Frame) []Event {
 			return nil
 		}
 		var evs []Event
+		l.symbolsIn.Add(1)
 		for _, r := range l.dec.AddSource(f.FecGen, int(f.FecIdx), f.Data) {
 			e := l.routeInner(r.Payload)
 			l.count(e, r.Reconstructed)
@@ -1166,6 +1405,7 @@ func (l *Link) route(f Frame) []Event {
 			return nil
 		}
 		var evs []Event
+		l.symbolsIn.Add(1)
 		for _, r := range l.dec.AddRepair(fec.RepairMeta{Gen: f.FecGen, K: f.FecK, E: f.FecE, Seed: f.FecSeed}, f.Data) {
 			e := l.routeInner(r.Payload)
 			l.count(e, r.Reconstructed)
@@ -1186,11 +1426,13 @@ func (l *Link) route(f Frame) []Event {
 			return nil
 		}
 		var evs []Event
+		l.symbolsIn.Add(1)
 		for _, r := range l.dec.AddSource(f.FecGen, int(f.FecIdx), f.Data) {
 			e := l.routeInner(r.Payload)
 			l.count(e, r.Reconstructed)
 			evs = append(evs, e...)
 		}
+		l.symbolsIn.Add(1)
 		for _, r := range l.dec.AddRepair(fec.RepairMeta{Gen: f.FecRGen, K: f.FecK, E: f.FecE, Seed: f.FecSeed}, f.Repair) {
 			e := l.routeInner(r.Payload)
 			l.count(e, r.Reconstructed)
@@ -1203,6 +1445,9 @@ func (l *Link) route(f Frame) []Event {
 }
 
 func (l *Link) count(evs []Event, reconstructed bool) {
+	if reconstructed {
+		l.nRebuilt.Add(1)
+	}
 	for _, ev := range evs {
 		if ev.Type == EventData {
 			l.nDelivered.Add(1)
@@ -1244,4 +1489,45 @@ func (l *Link) routeInner(inner []byte) []Event {
 
 func (l *Link) Keepalive() []byte {
 	return l.seal(BuildKeepaliveFrame(1))
+}
+
+// KeepaliveInPlaceOf is a keepalive on l that says l takes the place of old, a
+// session of the same end with the same peer: it carries a datagram of old
+// that names l, which only an end with the keys of both sessions can make.
+func (l *Link) KeepaliveInPlaceOf(old *Link) []byte {
+	return l.seal(BuildKeepInPlace(old.seal(BuildKeepMoved(l.ID()))))
+}
+
+// MovedTo says whether datagram is one of this session's that says its
+// sender has moved to session sid: what a KeepaliveInPlaceOf carries.
+func (l *Link) MovedTo(datagram []byte, sid uint32) bool {
+	evs, err := l.Decode(datagram)
+	if err != nil {
+		return false
+	}
+	for _, ev := range evs {
+		if ev.Type == EventKeepalive && ev.InPlaceOf == nil && ev.Token == sid && sid != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// EncodePortsAsk seals the question of which ports the peer listens on, with
+// the most paths that may carry traffic at once (0: no limit). A peer with
+// ports to draw flows from keeps to that in its own sending, as this end
+// then does in its own (Carry).
+func (l *Link) EncodePortsAsk(carry int) []byte {
+	return l.seal(BuildPortsAsk(uint8(min(max(carry, 0), 255))))
+}
+
+// EncodePortsOn seals the answer, for the path the question came by.
+func (l *Link) EncodePortsOn(path uint8, ports []uint16) []byte {
+	return l.sealOn(path, BuildPorts(ports))
+}
+
+// KeepaliveOn is a keepalive sealed for one path of the session: the answer
+// to a keepalive goes back the way that one came.
+func (l *Link) KeepaliveOn(path uint8) []byte {
+	return l.sealOn(path, BuildKeepaliveFrame(1))
 }

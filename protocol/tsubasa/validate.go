@@ -3,10 +3,14 @@ package tsubasa
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 	"net"
 	"net/netip"
+	"strconv"
+	"strings"
 	"time"
 
+	"github.com/sagernet/sing-box/transport/tsubasa"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -96,4 +100,42 @@ func addrOnInterface(name string, target netip.Addr) bool {
 		}
 	}
 	return false
+}
+
+// validateListenAddr mirrors tsubasa's listen address parsing without binding sockets.
+func validateListenAddr(addr string) error {
+	_, ports, err := net.SplitHostPort(addr)
+	if err != nil {
+		return err
+	}
+	a, b, ranged := strings.Cut(ports, "-")
+	if !ranged {
+		port, portErr := strconv.Atoi(ports)
+		if portErr != nil || port < 0 || port > 65535 {
+			return fmt.Errorf("tsubasa: listen %q: port must be 0 to 65535", addr)
+		}
+		return nil
+	}
+	first, err1 := strconv.Atoi(a)
+	last, err2 := strconv.Atoi(b)
+	if err1 != nil || err2 != nil || first < 1 || last > 65535 || first > last {
+		return fmt.Errorf("tsubasa: listen %q: a range of ports is FIRST-LAST, each from 1 to 65535", addr)
+	}
+	if last-first+1 > tsubasa.MaxPorts {
+		return fmt.Errorf("tsubasa: listen %q: %d ports, and a client is told of %d at most", addr, last-first+1, tsubasa.MaxPorts)
+	}
+	return nil
+}
+
+// listenPortFirst returns the first port of a FIRST-LAST range string.
+func listenPortFirst(ports string) (int, bool) {
+	a, _, ranged := strings.Cut(ports, "-")
+	if !ranged {
+		return 0, false
+	}
+	first, err := strconv.Atoi(a)
+	if err != nil {
+		return 0, false
+	}
+	return first, true
 }

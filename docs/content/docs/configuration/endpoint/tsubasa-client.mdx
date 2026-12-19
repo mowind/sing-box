@@ -16,6 +16,12 @@ title: Tsubasa Client
   "psk": "",
   "transport": "udp",
   "tls": {},
+  "max_rate": "",
+  "look": "",
+  "look_name": "",
+  "hop": "",
+  "via": "",
+  "via_psk": "",
   "address": ["10.9.0.2/24"],
   "system": false,
   "name": "",
@@ -48,7 +54,7 @@ title: Tsubasa Client
   "fec": {
     "enabled": false,
     "max_gen": 16,
-    "min_redundancy": 1,
+    "min_redundancy": 0,
     "max_redundancy": 16,
     "flush_interval": "25ms",
     "adapt_interval": "2s",
@@ -100,13 +106,41 @@ Pre-derived 32-byte pre-shared key encoded as base64 or 64-character hex. Useful
 
 ### transport
 
-Transport mode: `udp` (default), `tcp` (TCP/TLS fallback stream), `auto` (attempts UDP first, falls back to TCP/TLS after handshake timeout or sustained degradation), `faketcp` (Linux raw-socket IPv4 FakeTCP wire carrying datagrams without TCP-over-TCP meltdowns; requires `CAP_NET_RAW` + `CAP_NET_ADMIN`), or `faketcp-auto` (starts on UDP and falls back to FakeTCP automatically, probing back to UDP periodically).
+Transport mode: `udp` (default), `tcp` (TCP/TLS fallback stream), `auto` (attempts UDP first, falls back to TCP/TLS after handshake timeout or sustained degradation), `faketcp` (FakeTCP wire carrying datagrams under TCP headers without TCP-over-TCP meltdowns; on Linux raw-socket IPv4 requires `CAP_NET_RAW` + `CAP_NET_ADMIN`; on Windows uses WinDivert 2.2.2 with `WinDivert.dll` and `WinDivert64.sys` beside the executable and administrator rights), or `faketcp-auto` (starts on UDP and falls back to FakeTCP automatically, probing back to UDP periodically). FakeTCP dials; the server is still Linux.
 
 When `auto` is active over UDP, sustained post-FEC loss or inbound silence while sending also triggers a background TCP/TLS probe and falls back automatically. In `auto` or `faketcp-auto` fallback, UDP is automatically retried on network interface changes, session resume, disconnects, and periodic background probes, promoting back to UDP once a UDP handshake succeeds.
 
+Without `obfs` or `look`, the client logs a warning when the wire to a non-loopback server is not obfuscated (at start and when moving to another server); fake-TCP flows also warn when obfuscation is enabled with prefix `none` and no look is set.
+
+### max_rate
+
+Optional cap on the rate at which this client's streams send on the wire, e.g. `30M` (bits/s; `k`/`M`/`G` suffixes accepted; IP and UDP headers counted). Streams never exceed it; below it the send rate is learned as before. Packets are not held to it. Unset means no cap.
+
+### look
+
+How the wire looks, replacing `obfs`: `quic` or `tls` (empty or `none` disables). A `quic` look opens the session as a browser's HTTP/3 handshake to `look_name` and shapes every packet after as a QUIC packet, so the path must carry 1250-byte datagrams; a `tls` look opens as a TLS handshake. Requires `look_name`. Mutually exclusive with `obfs.enabled` and with `tls.enabled` (the look itself wraps the wire; the name to ask for goes in `look_name` alone).
+
+The look must match the transport: `quic` for `udp`, `auto`, or `faketcp-auto`; `tls` for `tcp` or `faketcp`. In `auto` and `faketcp-auto`, the UDP side uses the QUIC look and the fallback side uses the TLS look, with the same `look_name`.
+
+### look_name
+
+Server name the look asks for (e.g. `a.site.example`). Required when `look` is set; replaces the TLS SNI. The server must run with a matching `look` and its `look_target`.
+
+### hop
+
+Optional session renewal interval (e.g. `10m`). At intervals drawn within a third of the value, the client replaces its session with a new one from new source ports and a fresh handshake, the new session serving before the old is let go; streams go on across the hop. Off when empty. With a server of this build the old session is kept until the client is heard on the new one and state is handed over; an older server closes it when the new session is made, losing what is sent in the two round trips a session takes to make.
+
+### via
+
+Chain passphrase for reaching the server through a chain of relays (`tsubasa-middle`) instead of directly: set `server`/`server_port` to the chain's first relay and `via` to the chain's passphrase. The relays carry bytes they cannot read; the session is end-to-end with the server at the chain's end (configured with `carry_listen`), under this endpoint's own `password` or `psk`. Streams go end to end; each hop repairs its own loss and has its own look. Not allowed with `transport: "tcp"` (the chain carries datagrams). Mutually exclusive with `via_psk`. When `via` is set and `mtu` is unset, the default MTU is 1343 for the default `wire_mtu` 1452 (less with a smaller `wire_mtu`); an explicit `mtu` is preserved.
+
+### via_psk
+
+Pre-derived 32-byte chain key encoded as base64 or 64-character hex, the PSK form of `via`. Mutually exclusive with `via`.
+
 ### tls
 
-TLS configuration, see [TLS](/configuration/shared/tls/#outbound). Used for `tcp` or `auto` transport fallback.
+TLS configuration, see [TLS](/configuration/shared/tls/#outbound). Used for `tcp` or `auto` transport fallback. Not used when `look` is set: the look wraps the stream, and the name to ask for goes in `look_name` alone.
 
 ### address
 
@@ -194,11 +228,11 @@ Optional delay-based Copa congestion control (`enabled`, `delta`, `compete`) for
 
 ### obfs
 
-Outer UDP obfuscation settings (`none` or `tls` 5-byte record header prefix).
+Outer UDP obfuscation settings (`none` or `tls` 5-byte record header prefix). Replaced by `look` when set; `obfs.enabled` cannot be combined with `look`.
 
 ### fec
 
-Adaptive GF(256) forward error correction and HARQ retransmission settings.
+Adaptive GF(256) forward error correction and HARQ retransmission settings. `min_redundancy` defaults to `0`: on a path that has long lost nothing, repairs are sent only where they cost little (a full stream is repaired with wide generations within the flush interval; a thin stream sends none), while any loss resets this calm state. A value of `1` or more keeps at least that many repairs per generation regardless.
 
 ### reorder
 
@@ -206,7 +240,13 @@ Receiver packet reorder buffer settings.
 
 ### streams
 
-Reliable multiplexed stream (`tcp`, enabled by default) and unreliable sequenced datagram (`udp`) transport options over UDP.
+Reliable multiplexed stream (`tcp`, enabled by default) and unreliable sequenced datagram (`udp`) transport options over UDP. In 1.0.0-rc.3 streams are carried in stripes; stream support has its own capability bit, so against an rc.2–rc.2.5 peer the session still comes up and carries packets, but TCP falls back to packets instead of streams. Both ends need this build to carry TCP as streams. A one-way stream is no longer taken for a dead path, which also needs both ends on this build.
+
+内存限额与发送缓冲（yamabiko rc.3 行为）：当进程设置了内存限额（sing-box 的 `memory_limit` debug 选项，或 Go 运行时的 `GOMEMLIMIT` 环境变量）时，每个流尚未发送的缓冲为该限额的 1/32，且不少于 64 kB；未设置限额或限额不低于 256 MB 时，沿用流层默认的 8 MB。该行为不新增配置字段，由进程内存限额自动推导。
+
+### Wire compatibility
+
+Wire protocol 1 is unchanged: handshake and packets interoperate with 1.0.0-rc.2 through rc.2.5. Streams are not carried across those releases (see `streams`); keepalive answering on a one-way stream and session hand-over at a `hop` also need both ends on rc.3.
 
 ### Dial Fields
 
@@ -215,6 +255,8 @@ See [Dial Fields](/configuration/shared/dial/) for details.
 ## Weak-Network & Mobile Recommendations
 
 - **Recommended client baseline**: Enable `fec` (`"enabled": true`, `"residual_target": 0.001`), enable `obfs` (`"enabled": true`, `"prefix": "tls"`), set `"paths": 4`, use `"transport": "auto"` with `"tls"` configured, and keep `"streams": {"tcp": true}`.
+- **Stealth looks and rate caps**: Where `obfs` is not used, `look` (`quic` with `udp`/`auto`/`faketcp-auto`, `tls` with `tcp`/`faketcp`) with `look_name` replaces it and needs a server with a matching `look` and `look_target`. Set `max_rate` (e.g. `30M`) when the uplink is capped so stream sends stay under it on the wire.
+- **Session renewal and relay chains**: `hop` (e.g. `10m`) renews the session from new source ports while streams continue across the change. `via`/`via_psk` reaches a server at the end of a relay chain (the server configures `carry_listen`); it needs a datagram transport and reduces the default MTU to 1343 at the default `wire_mtu`.
 - **High-loss QUIC (`udp/443`) fallback**: Under heavy packet loss, rejecting `udp/443` (QUIC) fast so applications fall back to TCP over `streams.tcp` (rstream BBR + tail repair) often yields higher throughput than tunneling QUIC. Avoid blackholing `udp/443`; use a route `reject` action:
 
 ```json

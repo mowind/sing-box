@@ -3,10 +3,12 @@ package tsubasa
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -66,7 +68,8 @@ func newDeviceOptions(ctx context.Context, logger log.ContextLogger, handler tun
 	}
 }
 
-func buildBaseConfig(opts option.TsubasaEndpointOptions, logger log.ContextLogger) (tsubasa.Config, bool, bool, error) {
+func buildBaseConfig(role string, opts option.TsubasaEndpointOptions, logger log.ContextLogger) (tsubasa.Config, bool, bool, error) {
+	rolePrefix := "tsubasa-" + role + ": "
 	win, err := tsubasa.ParseWindow(opts.Window)
 	if err != nil {
 		return tsubasa.Config{}, false, false, err
@@ -88,6 +91,20 @@ func buildBaseConfig(opts option.TsubasaEndpointOptions, logger log.ContextLogge
 		if err != nil {
 			return tsubasa.Config{}, false, false, err
 		}
+	}
+	look := normalizeLook(opts.Look)
+	switch look {
+	case "":
+	case "quic", "tls":
+		if obfs {
+			return tsubasa.Config{}, false, false, E.New(rolePrefix, "the ", lookTitle(look), " look takes the obfuscation's place; set one of them")
+		}
+	default:
+		return tsubasa.Config{}, false, false, fmt.Errorf("%sinvalid look %q", rolePrefix, opts.Look)
+	}
+	maxRate, err := tsubasa.ParseRate(opts.MaxRate)
+	if err != nil {
+		return tsubasa.Config{}, false, false, fmt.Errorf("%smax_rate: %w", rolePrefix, err)
 	}
 
 	var fecCfg tsubasa.FECConfig
@@ -140,6 +157,8 @@ func buildBaseConfig(opts option.TsubasaEndpointOptions, logger log.ContextLogge
 		FEC:          fecCfg,
 		Obfs:         obfs,
 		ObfsMode:     obfsMode,
+		Look:         look,
+		MaxRate:      maxRate,
 		Reorder:      reorder,
 		ReorderDepth: reorderDepth,
 		ReorderHold:  reorderHold,
@@ -150,9 +169,70 @@ func buildBaseConfig(opts option.TsubasaEndpointOptions, logger log.ContextLogge
 		Streams:      streamsTCP || streamsUDP,
 		Datagrams:    streamsUDP,
 		NoTailRepair: noTailRepair,
-		Logger:       logger,
+		// A process told how much memory to keep within holds less of what its
+		// streams have not sent, as yamabiko does (see sendBufferFor there).
+		StreamSendBuffer: defaultStreamSendBuffer(),
+		Logger:           logger,
 	}
 	return cfg, streamsTCP, streamsUDP, nil
+}
+
+func normalizeLook(look string) string {
+	look = strings.ToLower(strings.TrimSpace(look))
+	if look == "none" {
+		return ""
+	}
+	return look
+}
+
+func lookForTransport(transport string) string {
+	switch transport {
+	case "udp", "auto", "faketcp-auto":
+		return "quic"
+	case "tcp", "faketcp":
+		return "tls"
+	default:
+		return ""
+	}
+}
+
+func validateLookTransport(look, transport string) error {
+	want := lookForTransport(transport)
+	if look == want {
+		return nil
+	}
+	if want == "" {
+		return fmt.Errorf("look = %q: transport = %q has no look", look, transport)
+	}
+	return fmt.Errorf("look = %q is not the look of transport = %q, which is %q", look, transport, want)
+}
+
+func clientConfigTransport(transportMode string) string {
+	switch transportMode {
+	case "faketcp":
+		return "faketcp"
+	case "faketcp-auto":
+		return "auto"
+	default:
+		return "udp"
+	}
+}
+
+func serverConfigTransport(serveUDP, serveFakeTCP bool) string {
+	if serveUDP && serveFakeTCP {
+		return "auto"
+	}
+	if serveFakeTCP {
+		return "faketcp"
+	}
+	return "udp"
+}
+
+func lookTitle(look string) string {
+	if look == "quic" {
+		return "QUIC"
+	}
+	return "TLS"
 }
 
 func resolvePSK(password, rawPSK string) ([]byte, error) {
@@ -166,6 +246,80 @@ func resolvePSK(password, rawPSK string) ([]byte, error) {
 		return tsubasa.DerivePSKCached(password), nil
 	}
 	return nil, nil
+}
+
+func resolveViaPSK(via, rawPSK string) ([]byte, error) {
+	if via != "" && rawPSK != "" {
+		return nil, E.New("via and via_psk are mutually exclusive")
+	}
+	if rawPSK != "" {
+		return tsubasa.ParsePSK(rawPSK)
+	}
+	if via != "" {
+		return tsubasa.DerivePSKCached(via), nil
+	}
+	return nil, nil
+}
+
+func resolveCarryPSK(password, rawPSK string) ([]byte, error) {
+	if password != "" && rawPSK != "" {
+		return nil, E.New("carry_password and carry_psk are mutually exclusive")
+	}
+	if rawPSK != "" {
+		return tsubasa.ParsePSK(rawPSK)
+	}
+	if password != "" {
+		return tsubasa.DerivePSKCached(password), nil
+	}
+	return nil, nil
+}
+
+func defaultClientMTU(carried bool, wireMTU int) uint32 {
+	if !carried {
+		return tsubasa.DefaultMTU
+	}
+	if wireMTU == 0 {
+		wireMTU = tsubasa.DefaultWireMTU
+	}
+	_, mtu := tsubasa.CarriedSizes(wireMTU)
+	return uint32(mtu)
+}
+
+func resolveServerListen(options option.TsubasaServerEndpointOptions, serveFakeTCP bool) (listenHost, listenPortRange, fakeTCPHost string, fakeTCPAddr netip.AddrPort, err error) {
+	listenHost = options.Listen.Build(netip.AddrFrom4([4]byte{127, 0, 0, 1})).String()
+	listenPortRange = options.ListenPortRange
+	if listenPortRange != "" {
+		if options.ListenPort != 0 {
+			return "", "", "", netip.AddrPort{}, E.New("tsubasa-server: listen_port_range and listen_port are mutually exclusive")
+		}
+		if err = validateListenAddr(net.JoinHostPort(listenHost, listenPortRange)); err != nil {
+			return "", "", "", netip.AddrPort{}, E.Cause(err, "tsubasa-server: listen_port_range")
+		}
+	}
+	if serveFakeTCP {
+		listenIP := netip.IPv4Unspecified()
+		if options.Listen != nil {
+			listenIP = netip.Addr(*options.Listen).Unmap()
+			if listenIP == netip.IPv6Unspecified() {
+				listenIP = netip.IPv4Unspecified()
+			}
+		}
+		if !listenIP.Is4() {
+			return "", "", "", netip.AddrPort{}, E.New("tsubasa-server: faketcp transport requires an IPv4 listen address, got ", listenIP)
+		}
+		if options.ListenPort == 0 && listenPortRange == "" {
+			return "", "", "", netip.AddrPort{}, E.New("tsubasa-server: faketcp transport requires a non-zero listen_port")
+		}
+		fakeTCPHost = listenIP.String()
+		if listenPortRange != "" {
+			if err = validateListenAddr(net.JoinHostPort(fakeTCPHost, listenPortRange)); err != nil {
+				return "", "", "", netip.AddrPort{}, E.Cause(err, "tsubasa-server: listen_port_range")
+			}
+		} else {
+			fakeTCPAddr = netip.AddrPortFrom(listenIP, options.ListenPort)
+		}
+	}
+	return listenHost, listenPortRange, fakeTCPHost, fakeTCPAddr, nil
 }
 
 func (e *endpointBase) newConnection(ctx context.Context, user string, localAddresses []netip.Prefix, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
@@ -537,8 +691,12 @@ func (c *serverDatagramPacketConn) WritePacket(buffer *buf.Buffer, _ M.Socksaddr
 	return nil
 }
 
-func (c *serverDatagramPacketConn) Close() error                       { return c.stream.Close() }
-func (c *serverDatagramPacketConn) LocalAddr() net.Addr                { return c.stream.LocalAddr() }
-func (c *serverDatagramPacketConn) SetDeadline(t time.Time) error      { return c.stream.SetDeadline(t) }
-func (c *serverDatagramPacketConn) SetReadDeadline(t time.Time) error  { return c.stream.SetReadDeadline(t) }
-func (c *serverDatagramPacketConn) SetWriteDeadline(t time.Time) error { return c.stream.SetWriteDeadline(t) }
+func (c *serverDatagramPacketConn) Close() error                  { return c.stream.Close() }
+func (c *serverDatagramPacketConn) LocalAddr() net.Addr           { return c.stream.LocalAddr() }
+func (c *serverDatagramPacketConn) SetDeadline(t time.Time) error { return c.stream.SetDeadline(t) }
+func (c *serverDatagramPacketConn) SetReadDeadline(t time.Time) error {
+	return c.stream.SetReadDeadline(t)
+}
+func (c *serverDatagramPacketConn) SetWriteDeadline(t time.Time) error {
+	return c.stream.SetWriteDeadline(t)
+}

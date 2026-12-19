@@ -28,6 +28,8 @@ const (
 type udpBatchWriter struct {
 	v4        *ipv4.PacketConn
 	v6        *ipv6.PacketConn
+	set       *PortSet          // a port range: one writer per socket
+	per       []*udpBatchWriter // and they are these
 	msgsPool  sync.Pool
 	oobPool   sync.Pool
 	noGSO     atomic.Bool
@@ -36,10 +38,29 @@ type udpBatchWriter struct {
 }
 
 func newUDPBatchWriter(conn any) *udpBatchWriter {
-	c, ok := common.Cast[*net.UDPConn](conn)
-	if !ok {
+	switch c := conn.(type) {
+	case *net.UDPConn:
+		return newUDPConnBatchWriter(c)
+	case *PortSet:
+		w := &udpBatchWriter{set: c}
+		w.per = make([]*udpBatchWriter, len(c.socks))
+		for i, sock := range c.socks {
+			w.per[i] = newUDPConnBatchWriter(sock)
+		}
+		return w
+	case *portSock:
+		return newUDPBatchWriter(c.set)
+	case *faketcpServerConn:
+		return nil
+	default:
+		if c, ok := common.Cast[*net.UDPConn](conn); ok {
+			return newUDPConnBatchWriter(c)
+		}
 		return nil
 	}
+}
+
+func newUDPConnBatchWriter(c *net.UDPConn) *udpBatchWriter {
 	w := &udpBatchWriter{
 		msgsPool: sync.Pool{
 			New: func() any {
@@ -87,6 +108,13 @@ func (w *udpBatchWriter) writeBatch(pkts [][]byte, addr net.Addr, segment bool) 
 	if len(pkts) == 0 {
 		return nil
 	}
+	if w.set != nil {
+		ua := asUDPAddr(addr)
+		if ua == nil {
+			return errors.New("tsubasa: batch address is not UDP")
+		}
+		return w.per[w.set.sockFor(ua)].writeBatch(pkts, addr, segment)
+	}
 	if !segment || w.noGSO.Load() {
 		return w.send(pkts, addr, false)
 	}
@@ -107,6 +135,15 @@ func (w *udpBatchWriter) writeBatch(pkts [][]byte, addr net.Addr, segment bool) 
 }
 
 func (w *udpBatchWriter) takeRefusal() error {
+	if w.set != nil {
+		var first error
+		for _, sub := range w.per {
+			if err := sub.takeRefusal(); err != nil && first == nil {
+				first = err
+			}
+		}
+		return first
+	}
 	w.refusedMu.Lock()
 	err := w.refused
 	w.refused = nil

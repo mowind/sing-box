@@ -1,7 +1,9 @@
 package tsubasa
 
 import (
+	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"time"
 
@@ -125,30 +127,112 @@ type Peer struct {
 }
 
 type Config struct {
-	PSK          []byte
-	Peers        []Peer
-	Win          Window
-	MaxWire      int
-	Policy       Policy
-	Idle         time.Duration
-	FEC          FECConfig
-	Failover     time.Duration
-	Obfs         bool
-	ObfsMode     ObfsMode
-	Reorder      bool
-	ReorderDepth int
-	ReorderHold  time.Duration
-	Paths        int
-	CC           bool
-	CCDelta      float64
-	CCCompete    bool
-	Autotune     time.Duration
-	DisablePQ    bool
-	Streams      bool
-	Datagrams    bool
-	NoTailRepair bool
-	Logger       logger.ContextLogger
+	PSK      []byte
+	Peers    []Peer
+	Win      Window
+	MaxWire  int
+	Policy   Policy
+	Idle     time.Duration
+	Measure  bool
+	FEC      FECConfig
+	Failover time.Duration
+	Obfs     bool
+	ObfsMode ObfsMode
+	// Look is how the wire looks to someone watching it. "": as Obfs says.
+	// "quic": a session opens as a browser's QUIC handshake and every packet
+	// after is a QUIC short-header packet; it takes the obfuscation's place,
+	// and both ends must be set alike. "tls": the TLS look, for streams and
+	// fake-TCP (over TCP headers either look is the TLS one).
+	Look             string
+	LookName         string // client: the server name the QUIC look asks for
+	LookTarget       string // server: the real site, host:port, non-handshake flights are carried to
+	Transport        string // datagram wire: "" / "udp" (default), "faketcp", or "auto" (UDP with fake-TCP fallback)
+	Reorder          bool
+	ReorderDepth     int
+	ReorderHold      time.Duration
+	Paths            int
+	Hop              time.Duration // client: make a new session from fresh source ports about this often; streams survive
+	CC               bool
+	CCDelta          float64
+	CCCompete        bool
+	Autotune         time.Duration
+	DisablePQ        bool
+	Streams          bool
+	Datagrams        bool
+	NoTailRepair     bool
+	StreamWindow     uint64
+	ConnWindow       uint64
+	MaxRate          int64
+	StreamSendBuffer int
+	Logger           logger.ContextLogger
+
+	// noPQ, oldStreams and judgeOn exist for tests of the upstream relay.
+	noPQ       bool
+	oldStreams bool
+	judgeOn    int
+	// wayOutOf says the local address a socket to a server would have; tests
+	// and carried sessions replace it.
+	wayOutOf func(server *net.UDPAddr) (net.IP, error)
+	// carry is the chain channel this session's wire runs over
+	// (NewCarriedClient); bare and noBare describe an end that carries for
+	// others and takes bare payloads to carry (crypto.CapCarry).
+	carry  *CarryPort
+	bare   bool
+	noBare bool
 }
+
+// linkConfig is the configuration a link is built with: under fake-TCP the
+// link trims its datagrams so the IP+TCP framing stays within the same path
+// MTU a UDP datagram would.
+func (c Config) linkConfig() Config {
+	if c.Transport == "faketcp" {
+		c.MaxWire -= fakeTCPWireOverhead
+	}
+	return c
+}
+
+// lookQUIC reports whether datagrams of this configuration go under the QUIC
+// look: over UDP, which is every datagram wire but the one under TCP headers.
+func (c Config) lookQUIC() bool { return c.Look == "quic" && c.Transport != "faketcp" }
+
+// lookSegments reports whether the wire is segments under TCP headers with a
+// look: the flow then opens as a browser's TLS handshake does, whichever look
+// is named, since TLS is what a look is where the headers say TCP.
+func (c Config) lookSegments() bool { return c.Look != "" && c.Transport == "faketcp" }
+
+// lookTLS reports whether a stream of this configuration opens as a browser's
+// TLS handshake: under either look, since TLS is what a look is over TCP.
+func (c Config) lookTLS() bool { return c.Look != "" }
+
+// errLookNeedsStream is the TLS look asked of an end that carries datagrams.
+var errLookNeedsStream = errors.New(`tsubasa: look "tls" is for the TCP stream transport and for fake-TCP; over UDP the look is "quic"`)
+
+// shaped reports whether something stands between the session's packets and the
+// wire, so that a datagram must be unwrapped before it can be read.
+func (c Config) shaped() bool { return c.Obfs || c.lookQUIC() || c.lookSegments() }
+
+// ackInterval is how often each side ACKs delivery so the peer can estimate RTT
+// and bandwidth.
+const ackInterval = 20 * time.Millisecond
+
+// pathTick is how often an end looks for keepalives due on its paths, and
+// pathAckInterval how often it reports when nothing but the choice of paths
+// needs the reports.
+const (
+	pathTick        = 10 * time.Millisecond
+	pathAckInterval = ReportEvery
+)
+
+// ackEvery is how often this end reports what it has received.
+func (c Config) ackEvery() time.Duration {
+	if c.Measure || c.CC || c.Autotune > 0 {
+		return ackInterval
+	}
+	return pathAckInterval
+}
+
+// ackTicks is that in pathTicks.
+func (c Config) ackTicks() int { return int(c.ackEvery() / pathTick) }
 
 func (c Config) maxWire() int {
 	if c.MaxWire <= 0 {
@@ -186,7 +270,7 @@ func (c Config) failover() time.Duration {
 }
 
 func (c Config) paths() int {
-	if c.Paths < 1 {
+	if c.Paths < 1 || (c.Transport != "" && c.Transport != "udp") || c.carry != nil {
 		return 1
 	}
 	return min(c.Paths, MaxPaths)
@@ -199,7 +283,12 @@ func (c Config) Validate() error {
 	if err := c.validatePeers(); err != nil {
 		return err
 	}
-	if c.Idle < 0 || c.Failover < 0 || c.ReorderHold < 0 || c.Autotune < 0 {
+	switch c.Transport {
+	case "", "udp", "faketcp", "auto":
+	default:
+		return fmt.Errorf("tsubasa: invalid transport %q", c.Transport)
+	}
+	if c.Idle < 0 || c.Failover < 0 || c.ReorderHold < 0 || c.Autotune < 0 || c.Hop < 0 {
 		return fmt.Errorf("tsubasa: durations must not be negative")
 	}
 	if c.CCDelta < 0 {
@@ -211,27 +300,77 @@ func (c Config) Validate() error {
 	if c.Paths < 0 || c.Paths > MaxPaths {
 		return fmt.Errorf("tsubasa: paths %d out of range 1..%d", c.Paths, MaxPaths)
 	}
+	if c.Paths > 1 && c.Transport != "" && c.Transport != "udp" {
+		return fmt.Errorf("tsubasa: several paths need the UDP transport, not %q", c.Transport)
+	}
+	if c.ObfsMode != ObfsModePlain && c.ObfsMode != ObfsModeTLS {
+		return fmt.Errorf("tsubasa: invalid obfs prefix %q", c.ObfsMode.String())
+	}
+	switch c.Look {
+	case "":
+		if c.LookName != "" || c.LookTarget != "" {
+			return fmt.Errorf("tsubasa: a look's name or target without the look")
+		}
+	case "quic":
+		if c.Obfs {
+			return fmt.Errorf("tsubasa: the QUIC look takes the obfuscation's place; set one of them")
+		}
+	case "tls":
+		if c.Obfs {
+			return fmt.Errorf("tsubasa: the TLS look takes the obfuscation's place; set one of them")
+		}
+	default:
+		return fmt.Errorf("tsubasa: invalid look %q", c.Look)
+	}
+	if c.CCCompete && !c.CC {
+		return fmt.Errorf("tsubasa: competitive CC requires CC enabled")
+	}
+	if c.MaxRate < 0 {
+		return fmt.Errorf("tsubasa: max_rate must not be negative")
+	}
+	if c.StreamSendBuffer < 0 {
+		return fmt.Errorf("tsubasa: stream_send_buffer must not be negative")
+	}
 	if err := c.FEC.validate(); err != nil {
 		return err
 	}
-	maxW := c.maxWire()
+	if c.Transport == "auto" {
+		udp := c
+		udp.Transport = "udp"
+		if err := udp.validateLinkBudget(); err != nil {
+			return err
+		}
+		ftcp := c
+		ftcp.Transport = "faketcp"
+		if err := ftcp.validateLinkBudget(); err != nil {
+			return fmt.Errorf("tsubasa: auto/faketcp: %w", err)
+		}
+		return nil
+	}
+	return c.validateLinkBudget()
+}
+
+func (c Config) validateLinkBudget() error {
+	cfg := c.linkConfig()
+	maxW := cfg.maxWire()
 	overhead := Overhead
-	if c.FEC.Enabled {
+	if cfg.FEC.Enabled {
 		overhead += FecDataHdr
 		maxW -= (FecRepairHdr - FecDataHdr) + fec.SymOverhead
 	}
-	if c.Obfs {
-		overhead += ObfsOverhead
-	}
+	overhead += cfg.obfsOverhead()
 	p := SizingParams{
 		Overhead: overhead,
 		DataHdr:  DataHdr,
 		FragHdr:  FragHdr,
 		MaxWire:  maxW,
-		Win:      c.Win,
-		Policy:   c.Policy,
+		Win:      cfg.Win,
+		Policy:   cfg.Policy,
 	}
-	return p.Validate()
+	if err := p.Validate(); err != nil {
+		return fmt.Errorf("tsubasa: %w", err)
+	}
+	return nil
 }
 
 func (c Config) validatePeers() error {
@@ -270,8 +409,23 @@ func (c Config) newInitiator() (*Initiator, error) {
 	} else if !c.Datagrams {
 		caps &^= CapDatagram
 	}
-	init.Announce(caps)
+	init.Announce(c.announced(caps))
 	return init, nil
+}
+
+// announced is caps as this configuration announces them: tests take parts out,
+// and an end that carries for others announces crypto.CapCarry.
+func (c Config) announced(caps Caps) Caps {
+	if c.noPQ {
+		caps &^= CapPQ
+	}
+	if c.oldStreams {
+		caps = caps&^(CapStream|CapDatagram) | CapOldStream
+	}
+	if c.bare && !c.noBare {
+		caps |= CapCarry
+	}
+	return caps
 }
 
 func (c Config) newObfuscator() *Obfuscator {
@@ -281,22 +435,30 @@ func (c Config) newObfuscator() *Obfuscator {
 	return NewObfuscator(c.PSK, c.ObfsMode)
 }
 
-func (c Config) newLink(sess *Session) (*Link, error) {
-	l, err := NewLink(sess, c.Win, c.maxWire(), c.Policy)
+func (c Config) newLink(sess *Session, server bool) (*Link, error) {
+	cfg := c.linkConfig()
+	l, err := NewLink(sess, cfg.Win, cfg.maxWire(), cfg.Policy)
 	if err != nil {
 		return nil, err
 	}
-	if c.FEC.Enabled {
-		l.EnableFEC(c.FEC.maxGen(), c.FEC.minR())
-		if c.FEC.HARQ {
+	l.JudgeOn(cfg.judgeOn)
+	if cfg.FEC.Enabled {
+		l.EnableFEC(cfg.FEC.maxGen(), cfg.FEC.minR())
+		if cfg.FEC.HARQ {
 			l.EnableHARQ(HARQConfig{})
 		}
 	}
-	if c.Obfs {
-		l.EnableObfs(ObfsOverhead)
+	if n := cfg.wireOverhead(server); n > 0 {
+		l.EnableObfs(n)
 	}
-	if c.CC {
-		l.EnableCC(c.CCDelta, c.CCCompete)
+	if cfg.CCCompete {
+		l.SetCompetitive(true)
+	}
+	if cfg.CC || cfg.Measure {
+		l.EnableAcks()
+	}
+	if cfg.CC {
+		l.EnableCC(cfg.CCDelta, cfg.CCCompete)
 	}
 	return l, nil
 }

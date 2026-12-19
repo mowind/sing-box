@@ -3,6 +3,7 @@ package tsubasa
 import (
 	"crypto/mlkem"
 	"errors"
+	mrand "math/rand/v2"
 	"sync"
 	"sync/atomic"
 
@@ -10,9 +11,11 @@ import (
 )
 
 const (
-	pqFrame  = HSPadTo - Overhead
-	pqSymbol = pqFrame - KEMHdr - 2
-	pqExtra  = 8
+	pqFrame    = HSPadTo - Overhead // 100: so that the datagram is a handshake's size
+	pqFrameMax = HSMax - Overhead   // 252: the largest a handshake datagram is
+	pqSymbol   = pqFrame - KEMHdr - 2
+
+	pqExtra = 8 // repairs past n, the most a decoder takes
 )
 
 var (
@@ -35,7 +38,7 @@ func newPQSender(blob []byte, source, repair uint8) *pqSender {
 	for i := 0; i < n; i++ {
 		src := padded[i*pqSymbol : (i+1)*pqSymbol]
 		enc.AddSource(src)
-		f, err := BuildKEMFrame(source, uint8(n), uint8(i), 0, src, pqFrame)
+		f, err := BuildKEMFrame(source, uint8(n), uint8(i), 0, src, pqPad())
 		if err != nil {
 			panic(err)
 		}
@@ -43,7 +46,7 @@ func newPQSender(blob []byte, source, repair uint8) *pqSender {
 	}
 	metas, coded := enc.Seal(n + pqExtra)
 	for i, m := range metas {
-		f, err := BuildKEMFrame(repair, uint8(n), 0, m.Seed, coded[i], pqFrame)
+		f, err := BuildKEMFrame(repair, uint8(n), 0, m.Seed, coded[i], pqPad())
 		if err != nil {
 			panic(err)
 		}
@@ -144,11 +147,20 @@ type pqState struct {
 	lossless bool
 }
 
+// pqPad draws the length one frame of the exchange is padded to. The padding is
+// inside the encryption and a receiver ignores it, so this asks nothing of the
+// other end.
+func pqPad() int { return pqFrame + mrand.IntN(pqFrameMax-pqFrame+1) }
+
+// flight is how many symbols the first sending of a key or a ciphertext is: the
+// sources, as many repairs, and up to pqExtra/2 repairs more, drawn, so that the
+// flight is not of one length either. Any n symbols rebuild what was cut, so the
+// receiver is told nothing about the count.
 func (p *pqState) flight() int {
 	if p.lossless {
 		return p.out.n
 	}
-	return 2 * p.out.n
+	return 2*p.out.n + mrand.IntN(pqExtra/2+1)
 }
 
 func (l *Link) SetLossless() {
@@ -206,7 +218,7 @@ func (l *Link) PQTick() [][]byte {
 		frames = p.out.take((p.out.n + 1) / 2)
 	}
 	p.try++
-	have, err := BuildKEMFrame(KEMHave, uint8(held), p.try, 0, nil, pqFrame)
+	have, err := BuildKEMFrame(KEMHave, uint8(held), p.try, 0, nil, pqPad())
 	if err != nil {
 		panic(err)
 	}
