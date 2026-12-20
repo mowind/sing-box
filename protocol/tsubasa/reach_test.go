@@ -87,14 +87,14 @@ func TestResolvedAddressesReachRoutingMetadata(t *testing.T) {
 
 	clientConn, serverConn := net.Pipe()
 	defer clientConn.Close()
-	ep.newConnection(context.Background(), "user", nil, serverConn, source, destination, addresses, nil)
+	ep.newConnection(context.Background(), "user", nil, serverConn, source, destination, addresses, nil, nil)
 	metadata := <-router.metadata
 	require.Equal(t, destination, metadata.Destination)
 	require.Equal(t, addresses, metadata.DestinationAddresses)
 
 	clientConn, serverConn = net.Pipe()
 	defer clientConn.Close()
-	ep.newPacketConnection(context.Background(), "user", nil, bufio.NewUnbindPacketConn(serverConn), source, destination, addresses, nil)
+	ep.newPacketConnection(context.Background(), "user", nil, bufio.NewUnbindPacketConn(serverConn), source, destination, addresses, nil, nil)
 	metadata = <-router.metadata
 	require.Equal(t, destination, metadata.Destination)
 	require.Equal(t, addresses, metadata.DestinationAddresses)
@@ -226,4 +226,58 @@ func TestRefuseClientAddress(t *testing.T) {
 	ep.cfg.ClientToClient = false
 	ep.server = nil
 	require.NoError(t, ep.refuseStreamAddress(clientAddr))
+
+	t.Run("final target check", func(t *testing.T) {
+		ep.cfg.ClientToClient = false
+		ep.server = srv
+		ep.localAddresses = []netip.Prefix{netip.MustParsePrefix("10.9.0.2/24")}
+		ep.dnsRouter = &reachDNSRouter{lookup: func(_ context.Context, domain string, options adapter.DNSQueryOptions) ([]netip.Addr, error) {
+			require.Equal(t, adapter.DNSQueryOptions{}, options, "stream targets must be resolved for every address family the exit supports")
+			switch domain {
+			case "blocked.example":
+				return []netip.Addr{clientAddr}, nil
+			case "public.example":
+				return []netip.Addr{netip.MustParseAddr("2001:db8::1")}, nil
+			default:
+				return nil, errors.New("unexpected lookup")
+			}
+		}}
+
+		// The endpoint rewrites the server's own tunnel address to loopback
+		// before routing, so the final check has to refuse it again.
+		metadata := adapter.InboundContext{Destination: M.SocksaddrFrom(netip.MustParseAddr("127.0.0.1"), 80)}
+		require.ErrorContains(t, ep.checkStreamDestination(ctx, &metadata), "tsubasa: refusing a stream to 127.0.0.1")
+		metadata = adapter.InboundContext{Destination: M.SocksaddrFrom(clientAddr, 80)}
+		require.ErrorContains(t, ep.checkStreamDestination(ctx, &metadata), "a client's address")
+
+		// A resolve action replaces DestinationAddresses with addresses the
+		// initial check has not seen.
+		metadata = adapter.InboundContext{
+			Destination:          M.Socksaddr{Fqdn: "target.example", Port: 80},
+			DestinationAddresses: []netip.Addr{netip.MustParseAddr("192.0.2.1"), clientAddr},
+		}
+		require.ErrorContains(t, ep.checkStreamDestination(ctx, &metadata), "a client's address")
+
+		// An override to a domain has no resolved addresses yet; the final
+		// check resolves and pins them.
+		metadata = adapter.InboundContext{Destination: M.Socksaddr{Fqdn: "blocked.example", Port: 80}}
+		require.ErrorContains(t, ep.checkStreamDestination(ctx, &metadata), "a client's address")
+		require.Equal(t, []netip.Addr{clientAddr}, metadata.DestinationAddresses)
+		metadata = adapter.InboundContext{Destination: M.Socksaddr{Fqdn: "public.example", Port: 80}}
+		require.NoError(t, ep.checkStreamDestination(ctx, &metadata))
+		require.Equal(t, []netip.Addr{netip.MustParseAddr("2001:db8::1")}, metadata.DestinationAddresses)
+
+		// An IPv4-only tunnel must not restrict the exit's DNS resolution of a
+		// stream target to IPv4.
+		addresses, err := ep.refuseStreamDestination(ctx, M.Socksaddr{Fqdn: "public.example", Port: 443})
+		require.NoError(t, err)
+		require.Equal(t, []netip.Addr{netip.MustParseAddr("2001:db8::1")}, addresses)
+
+		ep.cfg.ClientToClient = true
+		metadata = adapter.InboundContext{Destination: M.SocksaddrFrom(clientAddr, 80)}
+		require.NoError(t, ep.checkStreamDestination(ctx, &metadata))
+		metadata = adapter.InboundContext{Destination: M.Socksaddr{Fqdn: "blocked.example", Port: 80}}
+		require.NoError(t, ep.checkStreamDestination(ctx, &metadata))
+		ep.cfg.ClientToClient = false
+	})
 }

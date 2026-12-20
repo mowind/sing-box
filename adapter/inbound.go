@@ -88,7 +88,10 @@ type InboundContext struct {
 	NetworkStrategy *C.NetworkStrategy
 	FallbackDelay   time.Duration
 
-	DestinationAddresses                []netip.Addr
+	DestinationAddresses []netip.Addr
+	// DestinationCheck, if set, is called after routing selects the outbound
+	// and before the connection is handed to it. It may pin DestinationAddresses.
+	DestinationCheck                    func(ctx context.Context, metadata *InboundContext) error
 	DNSResponse                         *dns.Msg
 	NamedDNSResponses                   map[string]*dns.Msg
 	DestinationAddressMatchFromResponse bool

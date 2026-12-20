@@ -424,11 +424,11 @@ func (c *ClientEndpoint) writePacketBuffers(packetBuffers []*buf.Buffer) error {
 }
 
 func (c *ClientEndpoint) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
-	c.newConnection(ctx, "", c.localAddresses, conn, source, destination, nil, onClose)
+	c.newConnection(ctx, "", c.localAddresses, conn, source, destination, nil, nil, onClose)
 }
 
 func (c *ClientEndpoint) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
-	c.newPacketConnection(ctx, "", c.localAddresses, conn, source, destination, nil, onClose)
+	c.newPacketConnection(ctx, "", c.localAddresses, conn, source, destination, nil, nil, onClose)
 }
 
 func (c *ClientEndpoint) Status() tsubasa.ClientStatus {
@@ -510,7 +510,7 @@ func (c *ClientEndpoint) ListenPacketWithDestination(ctx context.Context, destin
 		return nil, netip.Addr{}, err
 	}
 	if c.streamsAvailableFor(N.NetworkUDP, destination.Addr) {
-		pc := newDatagramPacketConn(c.client.OpenUDP)
+		pc := c.newClientDatagramPacketConn(ctx)
 		if destination.IsIP() {
 			return pc, destination.Addr, nil
 		}
@@ -538,6 +538,24 @@ func (c *ClientEndpoint) ListenPacketWithDestination(ctx context.Context, destin
 		return iponly.NewPacketConn(c.logger, packetConn), destination.Addr, nil
 	}
 	return iponly.NewPacketConn(c.logger, packetConn), netip.Addr{}, nil
+}
+
+func (c *ClientEndpoint) newClientDatagramPacketConn(ctx context.Context) *datagramPacketConn {
+	packetConn := newDatagramPacketConn(c.client.OpenUDP)
+	packetConn.useStream = func(address netip.Addr) bool {
+		return c.streamsAvailableFor(N.NetworkUDP, address)
+	}
+	packetConn.openPacket = func(destination M.Socksaddr) (net.PacketConn, error) {
+		if destination.Addr.IsValid() && !supportsAddressFamily(c.localAddresses, destination.Addr) {
+			return nil, E.New("tsubasa: destination address family not configured on tunnel: ", destination)
+		}
+		conn, listenErr := c.device.ListenPacket(ctx, destination)
+		if listenErr != nil {
+			return nil, listenErr
+		}
+		return iponly.NewPacketConn(c.logger, conn), nil
+	}
+	return packetConn
 }
 
 func (c *ClientEndpoint) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {

@@ -322,7 +322,7 @@ func resolveServerListen(options option.TsubasaServerEndpointOptions, serveFakeT
 	return listenHost, listenPortRange, fakeTCPHost, fakeTCPAddr, nil
 }
 
-func (e *endpointBase) newConnection(ctx context.Context, user string, localAddresses []netip.Prefix, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, destinationAddresses []netip.Addr, onClose N.CloseHandlerFunc) {
+func (e *endpointBase) newConnection(ctx context.Context, user string, localAddresses []netip.Prefix, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, destinationAddresses []netip.Addr, destinationCheck func(context.Context, *adapter.InboundContext) error, onClose N.CloseHandlerFunc) {
 	var metadata adapter.InboundContext
 	metadata.Inbound = e.Tag()
 	metadata.InboundType = e.Type()
@@ -336,12 +336,13 @@ func (e *endpointBase) newConnection(ctx context.Context, user string, localAddr
 	// Resolved addresses checked by the stream guard keep outbound dialers from
 	// resolving the domain again to an address the guard has not seen.
 	metadata.DestinationAddresses = destinationAddresses
+	metadata.DestinationCheck = destinationCheck
 	e.logger.InfoContext(ctx, "inbound connection from ", source)
 	e.logger.InfoContext(ctx, "inbound connection to ", metadata.Destination)
 	e.router.RouteConnectionEx(ctx, conn, metadata, onClose)
 }
 
-func (e *endpointBase) newPacketConnection(ctx context.Context, user string, localAddresses []netip.Prefix, conn N.PacketConn, source M.Socksaddr, destination M.Socksaddr, destinationAddresses []netip.Addr, onClose N.CloseHandlerFunc) {
+func (e *endpointBase) newPacketConnection(ctx context.Context, user string, localAddresses []netip.Prefix, conn N.PacketConn, source M.Socksaddr, destination M.Socksaddr, destinationAddresses []netip.Addr, destinationCheck func(context.Context, *adapter.InboundContext) error, onClose N.CloseHandlerFunc) {
 	var metadata adapter.InboundContext
 	metadata.Inbound = e.Tag()
 	metadata.InboundType = e.Type()
@@ -356,6 +357,7 @@ func (e *endpointBase) newPacketConnection(ctx context.Context, user string, loc
 	// Resolved addresses checked by the stream guard keep outbound dialers from
 	// resolving the domain again to an address the guard has not seen.
 	metadata.DestinationAddresses = destinationAddresses
+	metadata.DestinationCheck = destinationCheck
 	e.logger.InfoContext(ctx, "inbound packet connection from ", source)
 	e.logger.InfoContext(ctx, "inbound packet connection to ", metadata.Destination)
 	e.router.RoutePacketConnectionEx(ctx, conn, metadata, onClose)
@@ -484,9 +486,14 @@ type dgPacket struct {
 
 type datagramPacketConn struct {
 	openUDP func(addr string) (*rstream.Stream, error)
+	// useStream chooses the stream path for a destination; destinations it
+	// rejects go through openPacket instead.
+	useStream  func(destination netip.Addr) bool
+	openPacket func(destination M.Socksaddr) (net.PacketConn, error)
 
 	mu      sync.Mutex
 	streams map[string]*rstream.Stream
+	packets map[bool]net.PacketConn
 	closed  bool
 	done    chan struct{}
 	recvCh  chan dgPacket
@@ -501,6 +508,7 @@ func newDatagramPacketConn(openUDP func(addr string) (*rstream.Stream, error)) *
 	return &datagramPacketConn{
 		openUDP:      openUDP,
 		streams:      make(map[string]*rstream.Stream),
+		packets:      make(map[bool]net.PacketConn),
 		done:         make(chan struct{}),
 		recvCh:       make(chan dgPacket, 128),
 		deadlineWake: make(chan struct{}),
@@ -562,6 +570,67 @@ func (c *datagramPacketConn) readLoop(target string, s *rstream.Stream, replyAdd
 	}
 }
 
+func (c *datagramPacketConn) getOrOpenPacket(ipv4 bool, destination M.Socksaddr) (net.PacketConn, error) {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil, net.ErrClosed
+	}
+	if packetConn, ok := c.packets[ipv4]; ok {
+		c.mu.Unlock()
+		return packetConn, nil
+	}
+	openPacket := c.openPacket
+	c.mu.Unlock()
+
+	if openPacket == nil {
+		return nil, E.New("tsubasa: no packet path for ", destination)
+	}
+	packetConn, err := openPacket(destination)
+	if err != nil {
+		return nil, err
+	}
+
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		_ = packetConn.Close()
+		return nil, net.ErrClosed
+	}
+	if existing, ok := c.packets[ipv4]; ok {
+		c.mu.Unlock()
+		_ = packetConn.Close()
+		return existing, nil
+	}
+	c.packets[ipv4] = packetConn
+	c.wg.Add(1)
+	go c.packetReadLoop(ipv4, packetConn)
+	c.mu.Unlock()
+	return packetConn, nil
+}
+
+func (c *datagramPacketConn) packetReadLoop(ipv4 bool, packetConn net.PacketConn) {
+	defer c.wg.Done()
+	buffer := make([]byte, 65535)
+	for {
+		n, addr, err := packetConn.ReadFrom(buffer)
+		if err != nil {
+			c.mu.Lock()
+			if c.packets[ipv4] == packetConn {
+				delete(c.packets, ipv4)
+			}
+			c.mu.Unlock()
+			return
+		}
+		data := append([]byte(nil), buffer[:n]...)
+		select {
+		case c.recvCh <- dgPacket{data: data, addr: addr}:
+		case <-c.done:
+			return
+		}
+	}
+}
+
 func (c *datagramPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	for {
 		c.deadlineMu.Lock()
@@ -607,6 +676,9 @@ func (c *datagramPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 		return 0, E.New("tsubasa: missing destination address")
 	}
 	dest := M.SocksaddrFromNet(addr)
+	if dest.Addr.IsValid() && c.useStream != nil && !c.useStream(dest.Addr) {
+		return c.writePacket(p, dest)
+	}
 	target := addr.String()
 	replyAddr := addr
 	if dest.IsValid() {
@@ -623,6 +695,15 @@ func (c *datagramPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	return len(p), nil
 }
 
+func (c *datagramPacketConn) writePacket(p []byte, destination M.Socksaddr) (int, error) {
+	address := destination.Addr.Unmap()
+	packetConn, err := c.getOrOpenPacket(address.Is4(), M.SocksaddrFrom(address, destination.Port))
+	if err != nil {
+		return 0, err
+	}
+	return packetConn.WriteTo(p, net.UDPAddrFromAddrPort(netip.AddrPortFrom(address, destination.Port)))
+}
+
 func (c *datagramPacketConn) Close() error {
 	c.mu.Lock()
 	if c.closed {
@@ -636,10 +717,18 @@ func (c *datagramPacketConn) Close() error {
 		toClose = append(toClose, s)
 	}
 	clear(c.streams)
+	toClosePackets := make([]net.PacketConn, 0, len(c.packets))
+	for _, packetConn := range c.packets {
+		toClosePackets = append(toClosePackets, packetConn)
+	}
+	clear(c.packets)
 	c.mu.Unlock()
 
 	for _, s := range toClose {
 		_ = s.Close()
+	}
+	for _, packetConn := range toClosePackets {
+		_ = packetConn.Close()
 	}
 	c.wg.Wait()
 	return nil

@@ -455,7 +455,7 @@ func (s *ServerEndpoint) NewStreamConnection(ctx context.Context, user string, c
 			_ = conn.Close()
 			return
 		}
-		s.newConnection(log.ContextWithNewID(ctx), user, s.localAddresses, conn, source, destination, destinationAddresses, N.OnceClose(func(closeErr error) {
+		s.newConnection(log.ContextWithNewID(ctx), user, s.localAddresses, conn, source, destination, destinationAddresses, s.checkStreamDestination, N.OnceClose(func(closeErr error) {
 			if closeErr != nil && !E.IsClosedOrCanceled(closeErr) {
 				if st, ok := conn.(*rstream.Stream); ok {
 					st.Reset(3)
@@ -478,7 +478,10 @@ func (s *ServerEndpoint) NewDatagramFlow(ctx context.Context, user string, strea
 			return
 		}
 		pc := newServerDatagramPacketConn(stream, destination)
-		s.newPacketConnection(log.ContextWithNewID(ctx), user, s.localAddresses, pc, source, destination, destinationAddresses, N.OnceClose(func(_ error) {
+		s.newPacketConnection(log.ContextWithNewID(ctx), user, s.localAddresses, pc, source, destination, destinationAddresses, s.checkStreamDestination, N.OnceClose(func(closeErr error) {
+			if closeErr != nil && !E.IsClosedOrCanceled(closeErr) {
+				stream.Reset(3)
+			}
 			_ = pc.Close()
 		}))
 	}()
@@ -546,11 +549,11 @@ func (s *ServerEndpoint) writePacketBuffers(packetBuffers []*buf.Buffer) error {
 }
 
 func (s *ServerEndpoint) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
-	s.newConnection(ctx, s.server.AuthenticatedUsername(source.Addr), s.localAddresses, conn, source, destination, nil, onClose)
+	s.newConnection(ctx, s.server.AuthenticatedUsername(source.Addr), s.localAddresses, conn, source, destination, nil, nil, onClose)
 }
 
 func (s *ServerEndpoint) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
-	s.newPacketConnection(ctx, s.server.AuthenticatedUsername(source.Addr), s.localAddresses, conn, source, destination, nil, onClose)
+	s.newPacketConnection(ctx, s.server.AuthenticatedUsername(source.Addr), s.localAddresses, conn, source, destination, nil, nil, onClose)
 }
 
 func (s *ServerEndpoint) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
@@ -634,22 +637,57 @@ func (s *ServerEndpoint) refuseStreamDestination(ctx context.Context, destinatio
 	if !destination.IsDomain() {
 		return nil, nil
 	}
+	addresses, err := s.resolveStreamTargets(ctx, destination)
+	if err != nil {
+		return nil, err
+	}
+	if err = s.refuseStreamAddresses(addresses); err != nil {
+		return nil, err
+	}
+	return addresses, nil
+}
+
+func (s *ServerEndpoint) resolveStreamTargets(ctx context.Context, destination M.Socksaddr) ([]netip.Addr, error) {
 	if s.dnsRouter == nil {
 		return nil, E.New("tsubasa: refusing a stream to ", destination, ": cannot resolve the target")
 	}
-	addresses, err := s.dnsRouter.Lookup(ctx, destination.Fqdn, tunnelDNSQueryOptions(s.localAddresses))
+	addresses, err := s.dnsRouter.Lookup(ctx, destination.Fqdn, adapter.DNSQueryOptions{})
 	if err != nil {
 		return nil, E.Cause(err, "refusing a stream to ", destination, ": cannot resolve the target")
 	}
 	if len(addresses) == 0 {
 		return nil, E.New("tsubasa: refusing a stream to ", destination, ": the target resolved to no address")
 	}
+	return addresses, nil
+}
+
+func (s *ServerEndpoint) refuseStreamAddresses(addresses []netip.Addr) error {
 	for _, address := range addresses {
-		if err = s.refuseStreamAddress(address); err != nil {
-			return nil, err
+		if err := s.refuseStreamAddress(address); err != nil {
+			return err
 		}
 	}
-	return addresses, nil
+	return nil
+}
+
+func (s *ServerEndpoint) checkStreamDestination(ctx context.Context, metadata *adapter.InboundContext) error {
+	destination := metadata.Destination
+	if destination.Addr.IsValid() {
+		return s.refuseStreamAddress(destination.Addr)
+	}
+	if !destination.IsDomain() {
+		return nil
+	}
+	addresses := metadata.DestinationAddresses
+	if len(addresses) == 0 {
+		var err error
+		addresses, err = s.resolveStreamTargets(adapter.WithContext(ctx, metadata), destination)
+		if err != nil {
+			return err
+		}
+		metadata.DestinationAddresses = addresses
+	}
+	return s.refuseStreamAddresses(addresses)
 }
 
 func (s *ServerEndpoint) refuseStreamAddress(address netip.Addr) error {

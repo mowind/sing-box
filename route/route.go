@@ -152,6 +152,12 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
 		buf.ReleaseMulti(buffers)
 		return err
 	}
+	if metadata.DestinationCheck != nil {
+		if err = metadata.DestinationCheck(ctx, &metadata); err != nil {
+			buf.ReleaseMulti(buffers)
+			return err
+		}
+	}
 	for _, buffer := range slices.Backward(buffers) {
 		conn = bufio.NewCachedConn(conn, buffer)
 	}
@@ -308,6 +314,12 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
 	if err != nil {
 		N.ReleaseMultiPacketBuffer(packetBuffers)
 		return err
+	}
+	if metadata.DestinationCheck != nil {
+		if err = metadata.DestinationCheck(ctx, &metadata); err != nil {
+			N.ReleaseMultiPacketBuffer(packetBuffers)
+			return err
+		}
 	}
 	for _, buffer := range slices.Backward(packetBuffers) {
 		conn = bufio.NewCachedPacketConn(conn, buffer.Buffer, buffer.Destination)
