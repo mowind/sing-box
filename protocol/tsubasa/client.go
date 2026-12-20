@@ -333,11 +333,42 @@ func (c *ClientEndpoint) waitReady(ctx context.Context) error {
 	return c.client.WaitReady(waitCtx)
 }
 
-func (c *ClientEndpoint) PreMatchFlow(network string, _ netip.Addr) adapter.PreMatchAction {
-	if network == N.NetworkTCP && c.streamsTCP && c.client.StreamsAvailable() {
-		return adapter.PreMatchContinue
+// onTunnelNetwork reports whether address belongs to the adapter's own tunnel
+// network. What is for that network goes as packets, so the tunnel keeps the
+// original addresses visible to the server.
+func (c *ClientEndpoint) onTunnelNetwork(address netip.Addr) bool {
+	if !address.IsValid() {
+		return false
 	}
-	if network == N.NetworkUDP && c.streamsUDP && c.client.DatagramsAvailable() {
+	address = address.Unmap()
+	for _, prefix := range c.localAddresses {
+		if !prefix.IsValid() || prefix.Addr().Is4() != address.Is4() {
+			continue
+		}
+		if prefix.Masked().Contains(address) {
+			return true
+		}
+	}
+	return false
+}
+
+// streamsAvailableFor says whether a new connection to destination goes as
+// streams. Destinations in the adapter's own network go as packets instead.
+func (c *ClientEndpoint) streamsAvailableFor(network string, destination netip.Addr) bool {
+	if c.onTunnelNetwork(destination) {
+		return false
+	}
+	switch network {
+	case N.NetworkTCP:
+		return c.streamsTCP && c.client.StreamsAvailable()
+	case N.NetworkUDP:
+		return c.streamsUDP && c.client.DatagramsAvailable()
+	}
+	return false
+}
+
+func (c *ClientEndpoint) PreMatchFlow(network string, destination netip.Addr) adapter.PreMatchAction {
+	if c.streamsAvailableFor(network, destination) {
 		return adapter.PreMatchContinue
 	}
 	return adapter.PreMatchFlow
@@ -393,11 +424,11 @@ func (c *ClientEndpoint) writePacketBuffers(packetBuffers []*buf.Buffer) error {
 }
 
 func (c *ClientEndpoint) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
-	c.newConnection(ctx, "", c.localAddresses, conn, source, destination, onClose)
+	c.newConnection(ctx, "", c.localAddresses, conn, source, destination, nil, onClose)
 }
 
 func (c *ClientEndpoint) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
-	c.newPacketConnection(ctx, "", c.localAddresses, conn, source, destination, onClose)
+	c.newPacketConnection(ctx, "", c.localAddresses, conn, source, destination, nil, onClose)
 }
 
 func (c *ClientEndpoint) Status() tsubasa.ClientStatus {
@@ -445,15 +476,17 @@ func (c *ClientEndpoint) DialContext(ctx context.Context, network string, destin
 	if err := c.waitReady(ctx); err != nil {
 		return nil, err
 	}
-	if network == N.NetworkTCP && c.streamsTCP && c.client.StreamsAvailable() {
-		return c.client.OpenStream(destination.String())
-	}
-	if network == N.NetworkUDP && c.streamsUDP && c.client.DatagramsAvailable() {
-		stream, err := c.client.OpenUDP(destination.String())
-		if err != nil {
-			return nil, err
+	if c.streamsAvailableFor(network, destination.Addr) {
+		switch network {
+		case N.NetworkTCP:
+			return c.client.OpenStream(destination.String())
+		case N.NetworkUDP:
+			stream, err := c.client.OpenUDP(destination.String())
+			if err != nil {
+				return nil, err
+			}
+			return newDatagramConn(stream, destination), nil
 		}
-		return newDatagramConn(stream, destination), nil
 	}
 	if destination.IsDomain() {
 		destinationAddresses, lookupErr := c.dnsRouter.Lookup(ctx, destination.Fqdn, tunnelDNSQueryOptions(c.localAddresses))
@@ -476,7 +509,7 @@ func (c *ClientEndpoint) ListenPacketWithDestination(ctx context.Context, destin
 	if err := c.waitReady(ctx); err != nil {
 		return nil, netip.Addr{}, err
 	}
-	if c.streamsUDP && c.client.DatagramsAvailable() {
+	if c.streamsAvailableFor(N.NetworkUDP, destination.Addr) {
 		pc := newDatagramPacketConn(c.client.OpenUDP)
 		if destination.IsIP() {
 			return pc, destination.Addr, nil

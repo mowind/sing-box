@@ -394,10 +394,11 @@ func (s *ServerEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) e
 			innerCfg := tsubasa.CarriedConfig(s.cfg)
 			innerCfg.MaxWire, _ = tsubasa.CarriedSizes(s.cfg.MaxWire)
 			innerServer, serr := tsubasa.NewServer(tsubasa.ServerOptions{
-				Context: scope.Context(),
-				Logger:  s.logger,
-				Config:  innerCfg,
-				Handler: s,
+				Context:  scope.Context(),
+				Logger:   s.logger,
+				Config:   innerCfg,
+				Handler:  s,
+				ShareHub: s.server,
 			})
 			if serr != nil {
 				return serr
@@ -442,20 +443,19 @@ func (h *serverConnectionHandler) NewConnection(ctx context.Context, conn net.Co
 }
 
 func (s *ServerEndpoint) NewStreamConnection(ctx context.Context, user string, conn net.Conn, source M.Socksaddr, destination M.Socksaddr) {
-	if destination.Addr.IsValid() {
-		if err := s.refuseClientAddress(destination.Addr); err != nil {
-			s.logger.WarnContext(ctx, "tsubasa: ", err)
+	s.loopGroup.Add(1)
+	go func() {
+		defer s.loopGroup.Done()
+		destinationAddresses, err := s.refuseStreamDestination(ctx, destination)
+		if err != nil {
+			s.logger.WarnContext(ctx, err)
 			if st, ok := conn.(*rstream.Stream); ok {
 				st.Reset(3)
 			}
 			_ = conn.Close()
 			return
 		}
-	}
-	s.loopGroup.Add(1)
-	go func() {
-		defer s.loopGroup.Done()
-		s.newConnection(log.ContextWithNewID(ctx), user, s.localAddresses, conn, source, destination, N.OnceClose(func(closeErr error) {
+		s.newConnection(log.ContextWithNewID(ctx), user, s.localAddresses, conn, source, destination, destinationAddresses, N.OnceClose(func(closeErr error) {
 			if closeErr != nil && !E.IsClosedOrCanceled(closeErr) {
 				if st, ok := conn.(*rstream.Stream); ok {
 					st.Reset(3)
@@ -467,19 +467,18 @@ func (s *ServerEndpoint) NewStreamConnection(ctx context.Context, user string, c
 }
 
 func (s *ServerEndpoint) NewDatagramFlow(ctx context.Context, user string, stream *rstream.Stream, source M.Socksaddr, destination M.Socksaddr) {
-	if destination.Addr.IsValid() {
-		if err := s.refuseClientAddress(destination.Addr); err != nil {
-			s.logger.WarnContext(ctx, "tsubasa: ", err)
+	s.loopGroup.Add(1)
+	go func() {
+		defer s.loopGroup.Done()
+		destinationAddresses, err := s.refuseStreamDestination(ctx, destination)
+		if err != nil {
+			s.logger.WarnContext(ctx, err)
 			stream.Reset(3)
 			_ = stream.Close()
 			return
 		}
-	}
-	s.loopGroup.Add(1)
-	go func() {
-		defer s.loopGroup.Done()
 		pc := newServerDatagramPacketConn(stream, destination)
-		s.newPacketConnection(log.ContextWithNewID(ctx), user, s.localAddresses, pc, source, destination, N.OnceClose(func(_ error) {
+		s.newPacketConnection(log.ContextWithNewID(ctx), user, s.localAddresses, pc, source, destination, destinationAddresses, N.OnceClose(func(_ error) {
 			_ = pc.Close()
 		}))
 	}()
@@ -547,11 +546,11 @@ func (s *ServerEndpoint) writePacketBuffers(packetBuffers []*buf.Buffer) error {
 }
 
 func (s *ServerEndpoint) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
-	s.newConnection(ctx, s.server.AuthenticatedUsername(source.Addr), s.localAddresses, conn, source, destination, onClose)
+	s.newConnection(ctx, s.server.AuthenticatedUsername(source.Addr), s.localAddresses, conn, source, destination, nil, onClose)
 }
 
 func (s *ServerEndpoint) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
-	s.newPacketConnection(ctx, s.server.AuthenticatedUsername(source.Addr), s.localAddresses, conn, source, destination, onClose)
+	s.newPacketConnection(ctx, s.server.AuthenticatedUsername(source.Addr), s.localAddresses, conn, source, destination, nil, onClose)
 }
 
 func (s *ServerEndpoint) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
@@ -569,11 +568,6 @@ func (s *ServerEndpoint) DialContext(ctx context.Context, network string, destin
 		if err != nil {
 			return nil, err
 		}
-		for _, address := range destinationAddresses {
-			if err = s.refuseClientAddress(address); err != nil {
-				return nil, err
-			}
-		}
 		return N.DialSerial(ctx, s.device, network, destination, destinationAddresses)
 	}
 	if !destination.Addr.IsValid() {
@@ -581,9 +575,6 @@ func (s *ServerEndpoint) DialContext(ctx context.Context, network string, destin
 	}
 	if !supportsAddressFamily(s.localAddresses, destination.Addr) {
 		return nil, E.New("tsubasa: destination address family not configured on tunnel: ", destination)
-	}
-	if err := s.refuseClientAddress(destination.Addr); err != nil {
-		return nil, err
 	}
 	return s.device.DialContext(ctx, network, destination)
 }
@@ -598,11 +589,6 @@ func (s *ServerEndpoint) ListenPacketWithDestination(ctx context.Context, destin
 		if err != nil {
 			return nil, netip.Addr{}, err
 		}
-		for _, address := range destinationAddresses {
-			if err = s.refuseClientAddress(address); err != nil {
-				return nil, netip.Addr{}, err
-			}
-		}
 		packetConn, destinationAddress, err := N.ListenSerial(ctx, s.device, destination, destinationAddresses)
 		if err != nil {
 			return nil, netip.Addr{}, err
@@ -611,11 +597,6 @@ func (s *ServerEndpoint) ListenPacketWithDestination(ctx context.Context, destin
 	}
 	if destination.Addr.IsValid() && !supportsAddressFamily(s.localAddresses, destination.Addr) {
 		return nil, netip.Addr{}, E.New("tsubasa: destination address family not configured on tunnel: ", destination)
-	}
-	if destination.Addr.IsValid() {
-		if err := s.refuseClientAddress(destination.Addr); err != nil {
-			return nil, netip.Addr{}, err
-		}
 	}
 	packetConn, err := s.device.ListenPacket(ctx, destination)
 	if err != nil {
@@ -646,7 +627,36 @@ func (s *ServerEndpoint) PreferredAddress(_ *adapter.InboundContext, address net
 	return s.started.Load() && s.server.Contains(address)
 }
 
-func (s *ServerEndpoint) refuseClientAddress(address netip.Addr) error {
+func (s *ServerEndpoint) refuseStreamDestination(ctx context.Context, destination M.Socksaddr) ([]netip.Addr, error) {
+	if destination.Addr.IsValid() {
+		return nil, s.refuseStreamAddress(destination.Addr)
+	}
+	if !destination.IsDomain() {
+		return nil, nil
+	}
+	if s.dnsRouter == nil {
+		return nil, E.New("tsubasa: refusing a stream to ", destination, ": cannot resolve the target")
+	}
+	addresses, err := s.dnsRouter.Lookup(ctx, destination.Fqdn, tunnelDNSQueryOptions(s.localAddresses))
+	if err != nil {
+		return nil, E.Cause(err, "refusing a stream to ", destination, ": cannot resolve the target")
+	}
+	if len(addresses) == 0 {
+		return nil, E.New("tsubasa: refusing a stream to ", destination, ": the target resolved to no address")
+	}
+	for _, address := range addresses {
+		if err = s.refuseStreamAddress(address); err != nil {
+			return nil, err
+		}
+	}
+	return addresses, nil
+}
+
+func (s *ServerEndpoint) refuseStreamAddress(address netip.Addr) error {
+	address = address.Unmap()
+	if address.IsLoopback() || address.IsUnspecified() || address.IsLinkLocalUnicast() || address.IsMulticast() {
+		return fmt.Errorf("tsubasa: refusing a stream to %v", address)
+	}
 	if s.cfg.ClientToClient || s.server == nil || !s.server.Holds(address) {
 		return nil
 	}

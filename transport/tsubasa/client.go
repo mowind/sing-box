@@ -126,12 +126,14 @@ type Client struct {
 	lastHS           time.Time
 	lastRX           time.Time
 	lastTX           time.Time
-	heard            uint64
-	kaSent           time.Time
-	kaAt             uint64
-	kaHeard          *Link
-	reading          *Link
-	tun              wireConn
+	// Keepalive tracking: kaReply is the link that answered the keepalive sent
+	// at kaSentAt, when rxCount equals kaSentRX.
+	rxCount  uint64
+	kaSentAt time.Time
+	kaSentRX uint64
+	kaReply  *Link
+	reading  *Link
+	tun      wireConn
 
 	// Active UDP session state
 	udpMu           sync.Mutex
@@ -1156,9 +1158,9 @@ func (c *Client) runDatagramSessionWith(conn0 wireConn, l *Link, fakeTCP bool) (
 	c.sessionOf = srvStr
 	c.lastHS = now
 	c.lastRX = now
-	c.kaSent = time.Time{}
-	c.kaAt = 0
-	c.kaHeard = nil
+	c.kaSentAt = time.Time{}
+	c.kaSentRX = 0
+	c.kaReply = nil
 	haveCalib, calWin, calMaxWire, calFakeTCP := c.haveCalib, c.calWin, c.calMaxWire, c.calFakeTCP
 	c.udpMu.Unlock()
 	c.mu.Unlock()
@@ -1521,7 +1523,7 @@ func (c *Client) handleUDPDatagram(rxBuf *[]byte, raw []byte, now time.Time, tun
 		return false
 	}
 	c.mu.Lock()
-	c.heard++
+	c.rxCount++
 	c.mu.Unlock()
 	for _, ev := range evs {
 		switch ev.Type {
@@ -1537,7 +1539,7 @@ func (c *Client) handleUDPDatagram(rxBuf *[]byte, raw []byte, now time.Time, tun
 			})
 		case EventKeepalive:
 			c.mu.Lock()
-			c.kaHeard = l
+			c.kaReply = l
 			c.mu.Unlock()
 		case EventPorts:
 			if l != nil && ev.Ports != nil {
@@ -1791,12 +1793,12 @@ func (c *Client) keepaliveAndFailoverLoop(ctx context.Context, fakeTCP bool) (*a
 			}
 			c.mu.Lock()
 			waits := time.Duration(0)
-			if c.kaHeard == l && !c.kaSent.IsZero() && c.heard == c.kaAt {
-				waits = time.Since(c.kaSent)
+			if c.kaReply == l && !c.kaSentAt.IsZero() && c.rxCount == c.kaSentRX {
+				waits = time.Since(c.kaSentAt)
 			}
 			gone := waits > max(failover, c.keepalive)
 			if gone {
-				c.kaSent = time.Time{}
+				c.kaSentAt = time.Time{}
 			}
 			c.mu.Unlock()
 			if gone {
@@ -2205,7 +2207,7 @@ func (c *Client) runTCPSessionWith(sc *StreamConn, l *Link) (bool, wireConn, *Li
 			continue
 		}
 		c.mu.Lock()
-		c.heard++
+		c.rxCount++
 		c.mu.Unlock()
 		pulse.heard(evs)
 		var pkts [][]byte
@@ -2234,7 +2236,7 @@ func (c *Client) runTCPSessionWith(sc *StreamConn, l *Link) (bool, wireConn, *Li
 				})
 			case EventKeepalive:
 				c.mu.Lock()
-				c.kaHeard = l
+				c.kaReply = l
 				c.mu.Unlock()
 			}
 		}

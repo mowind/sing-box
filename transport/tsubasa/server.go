@@ -47,6 +47,9 @@ type ServerOptions struct {
 	Config   Config
 	Handler  ServerHandler
 	Upstream func(ctx context.Context, sid uint32) (serverUpstream, error)
+	// ShareHub makes this server share client inner-address routing with
+	// another server, as a carried server does with the server it is reached through.
+	ShareHub *Server
 }
 
 // serverUpstream is the application side of a server session: what the
@@ -240,6 +243,15 @@ type hubRoute struct {
 	queue *tun.OutboundQueue
 }
 
+// serverHub is the client inner-address table of a server. A carried server
+// shares it with the server the chain is reached through, so clients behind
+// the chain are clients like the others.
+type serverHub struct {
+	mu   sync.RWMutex
+	byIP map[netip.Addr]hubRoute
+	kept eventLog
+}
+
 type streamKey struct {
 	key   *serverKey
 	token uint32
@@ -278,9 +290,7 @@ type Server struct {
 	sessions map[uint32]*serverSession
 	hints    map[netip.AddrPort]int
 
-	hubMu sync.RWMutex
-	byIP  map[netip.Addr]hubRoute
-	kept  eventLog
+	hub *serverHub
 
 	streamMu    sync.Mutex
 	streamConns map[streamKey]*serverStreams
@@ -473,6 +483,10 @@ func NewServer(options ServerOptions) (*Server, error) {
 	if err := options.Config.Validate(); err != nil {
 		return nil, err
 	}
+	hub := &serverHub{byIP: make(map[netip.Addr]hubRoute)}
+	if options.ShareHub != nil && options.ShareHub.hub != nil {
+		hub = options.ShareHub.hub
+	}
 	ctx, cancel := context.WithCancel(options.Context)
 	return &Server{
 		ctx:          ctx,
@@ -484,7 +498,7 @@ func NewServer(options ServerOptions) (*Server, error) {
 		upstreamHook: options.Upstream,
 		sessions:     make(map[uint32]*serverSession),
 		hints:        make(map[netip.AddrPort]int),
-		byIP:         make(map[netip.Addr]hubRoute),
+		hub:          hub,
 		streamConns:  make(map[streamKey]*serverStreams),
 		tcpConns:     make(map[*StreamConn]struct{}),
 		splices:      make(chan struct{}, lookSpliceMax),
@@ -553,34 +567,34 @@ func (s *Server) closeStreams() {
 }
 
 func (s *Server) registerIP(ip netip.Addr, owner any, user string, queue *tun.OutboundQueue) {
-	s.hubMu.Lock()
-	s.byIP[ip] = hubRoute{owner: owner, user: user, queue: queue}
-	s.hubMu.Unlock()
+	s.hub.mu.Lock()
+	s.hub.byIP[ip] = hubRoute{owner: owner, user: user, queue: queue}
+	s.hub.mu.Unlock()
 }
 
 func (s *Server) unregisterIP(ip netip.Addr, owner any) {
-	s.hubMu.Lock()
-	if r, ok := s.byIP[ip]; ok && r.owner == owner {
-		delete(s.byIP, ip)
+	s.hub.mu.Lock()
+	if r, ok := s.hub.byIP[ip]; ok && r.owner == owner {
+		delete(s.hub.byIP, ip)
 	}
-	s.hubMu.Unlock()
+	s.hub.mu.Unlock()
 }
 
 func (s *Server) Contains(address netip.Addr) bool {
-	s.hubMu.RLock()
-	_, ok := s.byIP[address]
-	s.hubMu.RUnlock()
+	s.hub.mu.RLock()
+	_, ok := s.hub.byIP[address]
+	s.hub.mu.RUnlock()
 	return ok
 }
 
 // Holds reports whether an inner address currently belongs to a client session.
 func (s *Server) Holds(address netip.Addr) bool {
-	s.hubMu.RLock()
-	r, ok := s.byIP[address]
+	s.hub.mu.RLock()
+	r, ok := s.hub.byIP[address]
 	if !ok && address.Is4In6() {
-		r, ok = s.byIP[address.Unmap()]
+		r, ok = s.hub.byIP[address.Unmap()]
 	}
-	s.hubMu.RUnlock()
+	s.hub.mu.RUnlock()
 	return ok && r.queue != nil
 }
 
@@ -589,9 +603,9 @@ func (s *Server) fromClient(owner any, pkt []byte) bool {
 	if !ok {
 		return false
 	}
-	s.hubMu.RLock()
-	r := s.byIP[dst]
-	s.hubMu.RUnlock()
+	s.hub.mu.RLock()
+	r := s.hub.byIP[dst]
+	s.hub.mu.RUnlock()
 	if r.queue == nil || r.owner == owner {
 		return false
 	}
@@ -599,16 +613,16 @@ func (s *Server) fromClient(owner any, pkt []byte) bool {
 		b := buf.NewSize(len(pkt))
 		_, _ = b.Write(pkt)
 		r.queue.WriteBuffers([]*buf.Buffer{b})
-	} else if n, due := s.kept.count(time.Now()); due {
+	} else if n, due := s.hub.kept.count(time.Now()); due {
 		s.logf("dropped %d packet(s) of one client for another, the latest for %v: client_to_client lets them through", n, dst)
 	}
 	return true
 }
 
 func (s *Server) reclaimIP(ip netip.Addr, owner any, user string, queue *tun.OutboundQueue, since time.Time) {
-	s.hubMu.RLock()
-	has := s.byIP[ip].owner
-	s.hubMu.RUnlock()
+	s.hub.mu.RLock()
+	has := s.hub.byIP[ip].owner
+	s.hub.mu.RUnlock()
 	if has == owner {
 		return
 	}
@@ -619,9 +633,9 @@ func (s *Server) reclaimIP(ip netip.Addr, owner any, user string, queue *tun.Out
 }
 
 func (s *Server) AuthenticatedUsername(address netip.Addr) string {
-	s.hubMu.RLock()
-	r, ok := s.byIP[address]
-	s.hubMu.RUnlock()
+	s.hub.mu.RLock()
+	r, ok := s.hub.byIP[address]
+	s.hub.mu.RUnlock()
 	if !ok {
 		return ""
 	}
@@ -633,9 +647,9 @@ func (s *Server) RouteOutbound(packet []byte) *tun.OutboundQueue {
 	if !ok {
 		return nil
 	}
-	s.hubMu.RLock()
-	r := s.byIP[dst]
-	s.hubMu.RUnlock()
+	s.hub.mu.RLock()
+	r := s.hub.byIP[dst]
+	s.hub.mu.RUnlock()
 	return r.queue
 }
 
@@ -648,9 +662,9 @@ func (s *Server) WritePacketBuffers(packetBuffers []*buf.Buffer, _ bool) error {
 			pb.Release()
 			continue
 		}
-		s.hubMu.RLock()
-		r := s.byIP[dst]
-		s.hubMu.RUnlock()
+		s.hub.mu.RLock()
+		r := s.hub.byIP[dst]
+		s.hub.mu.RUnlock()
 		if r.queue == nil {
 			pb.Release()
 			continue
@@ -1717,6 +1731,14 @@ func (s *Server) inPlaceOf(ss *serverSession, proof []byte) {
 	ss.mu.Unlock()
 	if fresh != nil {
 		_ = fresh.Close()
+	}
+	// The addresses the old session carried from the device are the new one's.
+	if s.handler != nil {
+		for _, ip := range old.inners() {
+			if ss.addInner(ip) {
+				s.registerIP(ip, ss, ss.key.name, ss.queue)
+			}
+		}
 	}
 	s.follows(ss, old)
 	s.logf("session %d takes the place of session %d", ss.link.ID(), old.link.ID())

@@ -322,7 +322,7 @@ func resolveServerListen(options option.TsubasaServerEndpointOptions, serveFakeT
 	return listenHost, listenPortRange, fakeTCPHost, fakeTCPAddr, nil
 }
 
-func (e *endpointBase) newConnection(ctx context.Context, user string, localAddresses []netip.Prefix, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+func (e *endpointBase) newConnection(ctx context.Context, user string, localAddresses []netip.Prefix, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, destinationAddresses []netip.Addr, onClose N.CloseHandlerFunc) {
 	var metadata adapter.InboundContext
 	metadata.Inbound = e.Tag()
 	metadata.InboundType = e.Type()
@@ -333,12 +333,15 @@ func (e *endpointBase) newConnection(ctx context.Context, user string, localAddr
 		destination.Addr = loopbackAddressFor(destination.Addr)
 	}
 	metadata.Destination = destination
+	// Resolved addresses checked by the stream guard keep outbound dialers from
+	// resolving the domain again to an address the guard has not seen.
+	metadata.DestinationAddresses = destinationAddresses
 	e.logger.InfoContext(ctx, "inbound connection from ", source)
 	e.logger.InfoContext(ctx, "inbound connection to ", metadata.Destination)
 	e.router.RouteConnectionEx(ctx, conn, metadata, onClose)
 }
 
-func (e *endpointBase) newPacketConnection(ctx context.Context, user string, localAddresses []netip.Prefix, conn N.PacketConn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+func (e *endpointBase) newPacketConnection(ctx context.Context, user string, localAddresses []netip.Prefix, conn N.PacketConn, source M.Socksaddr, destination M.Socksaddr, destinationAddresses []netip.Addr, onClose N.CloseHandlerFunc) {
 	var metadata adapter.InboundContext
 	metadata.Inbound = e.Tag()
 	metadata.InboundType = e.Type()
@@ -350,6 +353,9 @@ func (e *endpointBase) newPacketConnection(ctx context.Context, user string, loc
 		conn = bufio.NewNATPacketConn(bufio.NewNetPacketConn(conn), metadata.OriginDestination, destination)
 	}
 	metadata.Destination = destination
+	// Resolved addresses checked by the stream guard keep outbound dialers from
+	// resolving the domain again to an address the guard has not seen.
+	metadata.DestinationAddresses = destinationAddresses
 	e.logger.InfoContext(ctx, "inbound packet connection from ", source)
 	e.logger.InfoContext(ctx, "inbound packet connection to ", metadata.Destination)
 	e.router.RoutePacketConnectionEx(ctx, conn, metadata, onClose)

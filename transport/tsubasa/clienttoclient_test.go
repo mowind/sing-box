@@ -10,7 +10,6 @@ import (
 	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/logger"
-	N "github.com/sagernet/sing/common/network"
 )
 
 // c2cServerHandler keeps the packets the server writes to the device and
@@ -109,27 +108,7 @@ func testClientsReachEachOther(t *testing.T, reach bool, tryWait time.Duration) 
 	newClient := func() (*Client, chan []byte) {
 		t.Helper()
 		inbound := make(chan []byte, 8)
-		cli, err := NewClient(ClientOptions{
-			Context:   ctx,
-			Logger:    logger.NOP(),
-			Dialer:    N.SystemDialer,
-			Server:    rc3Socksaddr(t, srvConn.LocalAddr().String()),
-			Transport: "udp",
-			Config:    cfg,
-			Keepalive: time.Second,
-			Handler:   &c2cClientHandler{inbound: inbound},
-		})
-		if err != nil {
-			t.Fatalf("NewClient: %v", err)
-		}
-		t.Cleanup(func() { _ = cli.Close() })
-		cli.Start()
-		rctx, rcancel := context.WithTimeout(ctx, 15*time.Second)
-		err = cli.WaitReady(rctx)
-		rcancel()
-		if err != nil {
-			t.Fatalf("WaitReady: %v", err)
-		}
+		cli := startTestClient(t, ctx, srvConn.LocalAddr().String(), cfg, nil, time.Second, &c2cClientHandler{inbound: inbound})
 		return cli, inbound
 	}
 	clientA, inboundA := newClient()

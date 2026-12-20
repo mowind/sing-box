@@ -3,15 +3,19 @@ package tsubasa
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"net"
 	"net/netip"
 	"testing"
 	"time"
 
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/transport/tsubasa"
 	"github.com/sagernet/sing-box/transport/tsubasa/rstream"
 	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common/buf"
+	"github.com/sagernet/sing/common/bufio"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -50,6 +54,52 @@ func (reachProtocolClientHandler) WriteInboundBuffers(packetBuffers []*buf.Buffe
 
 func (reachProtocolClientHandler) FrontHeadroom() int { return 0 }
 
+type reachDNSRouter struct {
+	adapter.DNSRouter
+	lookup func(ctx context.Context, domain string, options adapter.DNSQueryOptions) ([]netip.Addr, error)
+}
+
+func (r *reachDNSRouter) Lookup(ctx context.Context, domain string, options adapter.DNSQueryOptions) ([]netip.Addr, error) {
+	return r.lookup(ctx, domain, options)
+}
+
+type reachMetadataRouter struct {
+	adapter.Router
+	metadata chan adapter.InboundContext
+}
+
+func (r *reachMetadataRouter) RouteConnectionEx(_ context.Context, conn net.Conn, metadata adapter.InboundContext, _ N.CloseHandlerFunc) {
+	r.metadata <- metadata
+	_ = conn.Close()
+}
+
+func (r *reachMetadataRouter) RoutePacketConnectionEx(_ context.Context, conn N.PacketConn, metadata adapter.InboundContext, _ N.CloseHandlerFunc) {
+	r.metadata <- metadata
+	_ = conn.Close()
+}
+
+func TestResolvedAddressesReachRoutingMetadata(t *testing.T) {
+	router := &reachMetadataRouter{metadata: make(chan adapter.InboundContext, 2)}
+	ep := &ServerEndpoint{endpointBase: endpointBase{router: router, logger: log.NewNOPFactory().Logger()}}
+	addresses := []netip.Addr{netip.MustParseAddr("192.0.2.1")}
+	source := M.SocksaddrFrom(netip.MustParseAddr("10.9.0.2"), 12345)
+	destination := M.Socksaddr{Fqdn: "target.example", Port: 80}
+
+	clientConn, serverConn := net.Pipe()
+	defer clientConn.Close()
+	ep.newConnection(context.Background(), "user", nil, serverConn, source, destination, addresses, nil)
+	metadata := <-router.metadata
+	require.Equal(t, destination, metadata.Destination)
+	require.Equal(t, addresses, metadata.DestinationAddresses)
+
+	clientConn, serverConn = net.Pipe()
+	defer clientConn.Close()
+	ep.newPacketConnection(context.Background(), "user", nil, bufio.NewUnbindPacketConn(serverConn), source, destination, addresses, nil)
+	metadata = <-router.metadata
+	require.Equal(t, destination, metadata.Destination)
+	require.Equal(t, addresses, metadata.DestinationAddresses)
+}
+
 func reachProtocolIPv4UDPPacket(src, dst string, payload []byte) []byte {
 	s := net.ParseIP(src).To4()
 	d := net.ParseIP(dst).To4()
@@ -69,7 +119,7 @@ func reachProtocolIPv4UDPPacket(src, dst string, payload []byte) []byte {
 }
 
 // TestRefuseClientAddress checks the endpoint-side stream guard: a client's
-// registered inner address is refused unless client_to_client is on.
+// registered inner address and local targets are refused unless allowed.
 func TestRefuseClientAddress(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -119,13 +169,61 @@ func TestRefuseClientAddress(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	ep := &ServerEndpoint{cfg: tsubasa.Config{}, server: srv}
-	err = ep.refuseClientAddress(clientAddr)
+	require.ErrorContains(t, ep.refuseStreamAddress(clientAddr), "a client's address")
+	require.NoError(t, ep.refuseStreamAddress(netip.MustParseAddr("10.9.0.3")))
+	require.NoError(t, ep.refuseStreamAddress(netip.MustParseAddr("192.0.2.1")))
+	for _, blocked := range []string{"127.0.0.1", "::1", "169.254.1.1", "fe80::1", "0.0.0.0", "::", "224.0.0.1", "ff02::1"} {
+		require.ErrorContains(t, ep.refuseStreamAddress(netip.MustParseAddr(blocked)), "tsubasa: refusing a stream to")
+	}
+	_, err = ep.refuseStreamDestination(ctx, M.SocksaddrFrom(clientAddr, 80))
 	require.ErrorContains(t, err, "a client's address")
-	require.NoError(t, ep.refuseClientAddress(netip.MustParseAddr("10.9.0.3")))
-	require.NoError(t, ep.refuseClientAddress(netip.MustParseAddr("192.0.2.1")))
+	_, err = ep.refuseStreamDestination(ctx, M.SocksaddrFrom(netip.MustParseAddr("192.0.2.1"), 80))
+	require.NoError(t, err)
+
+	resolverErr := errors.New("resolver down")
+	destination := M.Socksaddr{Fqdn: "target.example", Port: 80}
+	for _, testCase := range []struct {
+		name     string
+		router   *reachDNSRouter
+		contains string
+	}{
+		{name: "mixed", router: &reachDNSRouter{lookup: func(context.Context, string, adapter.DNSQueryOptions) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("192.0.2.1"), clientAddr}, nil
+		}}, contains: "a client's address"},
+		{name: "public", router: &reachDNSRouter{lookup: func(context.Context, string, adapter.DNSQueryOptions) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("192.0.2.1")}, nil
+		}}},
+		{name: "empty", router: &reachDNSRouter{lookup: func(context.Context, string, adapter.DNSQueryOptions) ([]netip.Addr, error) {
+			return nil, nil
+		}}, contains: "resolved to no address"},
+		{name: "error", router: &reachDNSRouter{lookup: func(context.Context, string, adapter.DNSQueryOptions) ([]netip.Addr, error) {
+			return nil, resolverErr
+		}}, contains: "cannot resolve the target"},
+		{name: "no router", contains: "cannot resolve the target"},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			ep := &ServerEndpoint{cfg: tsubasa.Config{}, server: srv}
+			if testCase.router != nil {
+				ep.dnsRouter = testCase.router
+			}
+			addresses, err := ep.refuseStreamDestination(ctx, destination)
+			if testCase.contains == "" {
+				require.NoError(t, err)
+				if testCase.name == "public" {
+					require.Equal(t, []netip.Addr{netip.MustParseAddr("192.0.2.1")}, addresses)
+				}
+				return
+			}
+			require.ErrorContains(t, err, testCase.contains)
+			if testCase.name == "error" {
+				require.ErrorIs(t, err, resolverErr)
+			}
+		})
+	}
+
 	ep.cfg.ClientToClient = true
-	require.NoError(t, ep.refuseClientAddress(clientAddr))
+	require.NoError(t, ep.refuseStreamAddress(clientAddr))
 	ep.cfg.ClientToClient = false
 	ep.server = nil
-	require.NoError(t, ep.refuseClientAddress(clientAddr))
+	require.NoError(t, ep.refuseStreamAddress(clientAddr))
 }

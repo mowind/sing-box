@@ -7,14 +7,13 @@ import (
 	"time"
 
 	"github.com/sagernet/sing/common/logger"
-	N "github.com/sagernet/sing/common/network"
 )
 
 // idleSessionState says the session a client is on and whether a keepalive
 // of that session has been answered.
 func idleSessionState(cli *Client) (uint32, bool) {
 	cli.mu.Lock()
-	heard := cli.kaHeard
+	heard := cli.kaReply
 	cli.mu.Unlock()
 	cli.udpMu.Lock()
 	l := cli.udpLink
@@ -58,28 +57,7 @@ func TestAnIdleClientMakesANewSessionWhenTheServerIsStartedAgain(t *testing.T) {
 	})
 	startClient := func() *Client {
 		t.Helper()
-		cli, err := NewClient(ClientOptions{
-			Context:   ctx,
-			Logger:    logger.NOP(),
-			Dialer:    N.SystemDialer,
-			Server:    rc3Socksaddr(t, srvConn.LocalAddr().String()),
-			Transport: "udp",
-			Config:    cfg,
-			Keepalive: time.Second,
-			Handler:   noopClientHandler{},
-		})
-		if err != nil {
-			t.Fatalf("NewClient: %v", err)
-		}
-		t.Cleanup(func() { _ = cli.Close() })
-		cli.Start()
-		rctx, rcancel := context.WithTimeout(ctx, 15*time.Second)
-		err = cli.WaitReady(rctx)
-		rcancel()
-		if err != nil {
-			t.Fatalf("WaitReady: %v", err)
-		}
-		return cli
+		return startTestClient(t, ctx, srvConn.LocalAddr().String(), cfg, nil, time.Second, noopClientHandler{})
 	}
 	cli := startClient()
 	unanswered := startClient()
@@ -117,7 +95,7 @@ func TestAnIdleClientMakesANewSessionWhenTheServerIsStartedAgain(t *testing.T) {
 		_ = srv2.Close()
 	})
 	unanswered.mu.Lock()
-	unanswered.kaHeard = nil // as with a server that answers no keepalive
+	unanswered.kaReply = nil // as with a server that answers no keepalive
 	unanswered.mu.Unlock()
 	has := func(session uint32) bool {
 		srv2.mu.Lock()

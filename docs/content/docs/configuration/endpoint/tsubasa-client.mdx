@@ -242,6 +242,8 @@ Receiver packet reorder buffer settings.
 
 Reliable multiplexed stream (`tcp`, enabled by default) and unreliable sequenced datagram (`udp`) transport options over UDP. In 1.0.0-rc.3 streams are carried in stripes; stream support has its own capability bit, so against an rc.2–rc.2.5 peer the session still comes up and carries packets, but TCP falls back to packets instead of streams. Both ends need this build to carry TCP as streams. A one-way stream is no longer taken for a dead path, which also needs both ends on this build.
 
+Destinations in the configured tunnel network (`address` prefixes, such as other clients and the server's tunnel address) always go as packets rather than streams, so the server sees the original addresses.
+
 内存限额与发送缓冲（yamabiko rc.3 行为）：当进程设置了内存限额（sing-box 的 `memory_limit` debug 选项，或 Go 运行时的 `GOMEMLIMIT` 环境变量）时，每个流尚未发送的缓冲为该限额的 1/32，且不少于 64 kB；未设置限额或限额不低于 256 MB 时，沿用流层默认的 8 MB。该行为不新增配置字段，由进程内存限额自动推导。
 
 ### Wire compatibility
