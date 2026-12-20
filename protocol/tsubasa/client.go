@@ -21,6 +21,7 @@ import (
 	"github.com/sagernet/sing-box/service/oomkiller"
 	"github.com/sagernet/sing-box/transport/device"
 	"github.com/sagernet/sing-box/transport/tsubasa"
+	"github.com/sagernet/sing-box/transport/tsubasa/rstream"
 	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
@@ -367,6 +368,22 @@ func (c *ClientEndpoint) streamsAvailableFor(network string, destination netip.A
 	return false
 }
 
+// datagramDispatch reports whether a new UDP connection dispatches each
+// target by itself: targets outside the tunnel network may use datagram
+// streams, while targets in the tunnel network or of another family fall
+// back to device packet connections. A domain first target is dispatched
+// only when datagram streams are available, as it cannot be classified
+// before it is resolved.
+func (c *ClientEndpoint) datagramDispatch(destination M.Socksaddr) bool {
+	if !c.streamsUDP {
+		return false
+	}
+	if destination.IsIP() {
+		return true
+	}
+	return c.client.DatagramsAvailable()
+}
+
 func (c *ClientEndpoint) PreMatchFlow(network string, destination netip.Addr) adapter.PreMatchAction {
 	if c.streamsAvailableFor(network, destination) {
 		return adapter.PreMatchContinue
@@ -509,7 +526,7 @@ func (c *ClientEndpoint) ListenPacketWithDestination(ctx context.Context, destin
 	if err := c.waitReady(ctx); err != nil {
 		return nil, netip.Addr{}, err
 	}
-	if c.streamsAvailableFor(N.NetworkUDP, destination.Addr) {
+	if c.datagramDispatch(destination) {
 		pc := c.newClientDatagramPacketConn(ctx)
 		if destination.IsIP() {
 			return pc, destination.Addr, nil
@@ -527,33 +544,36 @@ func (c *ClientEndpoint) ListenPacketWithDestination(ctx context.Context, destin
 		}
 		return iponly.NewPacketConn(c.logger, packetConn), destinationAddress, nil
 	}
-	if destination.Addr.IsValid() && !supportsAddressFamily(c.localAddresses, destination.Addr) {
-		return nil, netip.Addr{}, E.New("tsubasa: destination address family not configured on tunnel: ", destination)
-	}
-	packetConn, err := c.device.ListenPacket(ctx, destination)
+	packetConn, err := c.listenDevicePacket(ctx, destination)
 	if err != nil {
 		return nil, netip.Addr{}, err
 	}
 	if destination.IsIP() {
-		return iponly.NewPacketConn(c.logger, packetConn), destination.Addr, nil
+		return packetConn, destination.Addr, nil
 	}
-	return iponly.NewPacketConn(c.logger, packetConn), netip.Addr{}, nil
+	return packetConn, netip.Addr{}, nil
+}
+
+func (c *ClientEndpoint) listenDevicePacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	if destination.Addr.IsValid() && !supportsAddressFamily(c.localAddresses, destination.Addr) {
+		return nil, E.New("tsubasa: destination address family not configured on tunnel: ", destination)
+	}
+	packetConn, err := c.device.ListenPacket(ctx, destination)
+	if err != nil {
+		return nil, err
+	}
+	return iponly.NewPacketConn(c.logger, packetConn), nil
 }
 
 func (c *ClientEndpoint) newClientDatagramPacketConn(ctx context.Context) *datagramPacketConn {
-	packetConn := newDatagramPacketConn(c.client.OpenUDP)
+	packetConn := newDatagramPacketConn(func(address string) (*rstream.Stream, error) {
+		return c.client.OpenUDP(address)
+	})
 	packetConn.useStream = func(address netip.Addr) bool {
 		return c.streamsAvailableFor(N.NetworkUDP, address)
 	}
 	packetConn.openPacket = func(destination M.Socksaddr) (net.PacketConn, error) {
-		if destination.Addr.IsValid() && !supportsAddressFamily(c.localAddresses, destination.Addr) {
-			return nil, E.New("tsubasa: destination address family not configured on tunnel: ", destination)
-		}
-		conn, listenErr := c.device.ListenPacket(ctx, destination)
-		if listenErr != nil {
-			return nil, listenErr
-		}
-		return iponly.NewPacketConn(c.logger, conn), nil
+		return c.listenDevicePacket(ctx, destination)
 	}
 	return packetConn
 }

@@ -616,10 +616,15 @@ func (c *datagramPacketConn) packetReadLoop(ipv4 bool, packetConn net.PacketConn
 		n, addr, err := packetConn.ReadFrom(buffer)
 		if err != nil {
 			c.mu.Lock()
+			removed := false
 			if c.packets[ipv4] == packetConn {
 				delete(c.packets, ipv4)
+				removed = true
 			}
 			c.mu.Unlock()
+			if removed {
+				_ = packetConn.Close()
+			}
 			return
 		}
 		data := append([]byte(nil), buffer[:n]...)
