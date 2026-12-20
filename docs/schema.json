@@ -5701,6 +5701,12 @@
               "minimum": 0,
               "maximum": 65535
             },
+            "servers": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/ServerOptions"
+              }
+            },
             "system": {
               "type": "boolean"
             },
@@ -5750,6 +5756,9 @@
             "streams": {
               "$ref": "#/$defs/TsubasaStreamsOptions"
             },
+            "cc": {
+              "$ref": "#/$defs/TsubasaCCOptions"
+            },
             "window": {
               "type": "string"
             },
@@ -5764,17 +5773,22 @@
             "disable_pq": {
               "type": "boolean"
             },
+            "max_rate": {
+              "type": "string"
+            },
+            "look": {
+              "type": "string",
+              "enum": [
+                "none",
+                "quic",
+                "tls"
+              ]
+            },
             "password": {
               "type": "string"
             },
             "psk": {
               "type": "string"
-            },
-            "servers": {
-              "type": "array",
-              "items": {
-                "$ref": "#/$defs/TsubasaServerOptions"
-              }
             },
             "transport": {
               "type": "string",
@@ -5829,17 +5843,6 @@
             "autotune": {
               "$ref": "#/$defs/Duration"
             },
-            "max_rate": {
-              "type": "string"
-            },
-            "look": {
-              "type": "string",
-              "enum": [
-                "none",
-                "quic",
-                "tls"
-              ]
-            },
             "look_name": {
               "type": "string"
             },
@@ -5851,9 +5854,6 @@
             },
             "via_psk": {
               "type": "string"
-            },
-            "cc": {
-              "$ref": "#/$defs/TsubasaCCOptions"
             }
           },
           "required": [
@@ -5974,6 +5974,9 @@
             "streams": {
               "$ref": "#/$defs/TsubasaStreamsOptions"
             },
+            "cc": {
+              "$ref": "#/$defs/TsubasaCCOptions"
+            },
             "window": {
               "type": "string"
             },
@@ -5987,6 +5990,17 @@
             },
             "disable_pq": {
               "type": "boolean"
+            },
+            "max_rate": {
+              "type": "string"
+            },
+            "look": {
+              "type": "string",
+              "enum": [
+                "none",
+                "quic",
+                "tls"
+              ]
             },
             "password": {
               "type": "string"
@@ -6026,6 +6040,9 @@
             "tls": {
               "$ref": "#/$defs/InboundTLSOptions"
             },
+            "client_to_client": {
+              "type": "boolean"
+            },
             "address": {
               "anyOf": [
                 {
@@ -6045,17 +6062,6 @@
             "workers": {
               "type": "integer"
             },
-            "max_rate": {
-              "type": "string"
-            },
-            "look": {
-              "type": "string",
-              "enum": [
-                "none",
-                "quic",
-                "tls"
-              ]
-            },
             "look_target": {
               "type": "string"
             },
@@ -6070,9 +6076,6 @@
             },
             "listen_port_range": {
               "type": "string"
-            },
-            "cc": {
-              "$ref": "#/$defs/TsubasaCCOptions"
             }
           },
           "required": [
@@ -18960,23 +18963,6 @@
           "$ref": "#/$defs/Duration"
         }
       },
-      "additionalProperties": false
-    },
-    "TsubasaServerOptions": {
-      "type": "object",
-      "properties": {
-        "server": {
-          "type": "string"
-        },
-        "server_port": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 65535
-        }
-      },
-      "required": [
-        "server"
-      ],
       "additionalProperties": false
     },
     "TsubasaServerUser": {

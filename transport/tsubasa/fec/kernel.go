@@ -19,6 +19,9 @@ type kernel struct {
 	why    string // when not usable: what the processor lacks
 	mulAdd func(dst, src []byte, c byte)
 	mul    func(dst, src []byte, c byte)
+	// sum says the kernel adds every source into one, two or four
+	// destinations at once, over whole runs of 64 bytes (sumRuns).
+	sum bool
 }
 
 // best is the kernel in use: the first usable one of this architecture's, or

@@ -577,6 +577,11 @@ func (c *Client) keepaliveLoop(ctx context.Context) {
 			return
 		case <-t.C:
 			t.Reset(jittered(c.keepalive))
+			c.mu.Lock()
+			if c.kaSent.IsZero() || c.heard != c.kaAt {
+				c.kaSent, c.kaAt = time.Now(), c.heard
+			}
+			c.mu.Unlock()
 			c.udpMu.Lock()
 			tun, l := c.udpWire, c.udpLink
 			c.udpMu.Unlock()

@@ -280,6 +280,7 @@ type Server struct {
 
 	hubMu sync.RWMutex
 	byIP  map[netip.Addr]hubRoute
+	kept  eventLog
 
 	streamMu    sync.Mutex
 	streamConns map[streamKey]*serverStreams
@@ -399,6 +400,11 @@ func (ss *serverSession) snapshot() (net.Addr, time.Time) {
 	ss.mu.Lock()
 	defer ss.mu.Unlock()
 	return ss.peer, ss.last
+}
+
+func (ss *serverSession) heardAt() time.Time {
+	_, last := ss.snapshot()
+	return last
 }
 
 func (ss *serverSession) addInner(src netip.Addr) bool {
@@ -565,6 +571,51 @@ func (s *Server) Contains(address netip.Addr) bool {
 	_, ok := s.byIP[address]
 	s.hubMu.RUnlock()
 	return ok
+}
+
+// Holds reports whether an inner address currently belongs to a client session.
+func (s *Server) Holds(address netip.Addr) bool {
+	s.hubMu.RLock()
+	r, ok := s.byIP[address]
+	if !ok && address.Is4In6() {
+		r, ok = s.byIP[address.Unmap()]
+	}
+	s.hubMu.RUnlock()
+	return ok && r.queue != nil
+}
+
+func (s *Server) fromClient(owner any, pkt []byte) bool {
+	_, dst, ok := innerIPs(pkt)
+	if !ok {
+		return false
+	}
+	s.hubMu.RLock()
+	r := s.byIP[dst]
+	s.hubMu.RUnlock()
+	if r.queue == nil || r.owner == owner {
+		return false
+	}
+	if s.cfg.ClientToClient {
+		b := buf.NewSize(len(pkt))
+		_, _ = b.Write(pkt)
+		r.queue.WriteBuffers([]*buf.Buffer{b})
+	} else if n, due := s.kept.count(time.Now()); due {
+		s.logf("dropped %d packet(s) of one client for another, the latest for %v: client_to_client lets them through", n, dst)
+	}
+	return true
+}
+
+func (s *Server) reclaimIP(ip netip.Addr, owner any, user string, queue *tun.OutboundQueue, since time.Time) {
+	s.hubMu.RLock()
+	has := s.byIP[ip].owner
+	s.hubMu.RUnlock()
+	if has == owner {
+		return
+	}
+	if o, ok := has.(interface{ heardAt() time.Time }); ok && !o.heardAt().Before(since) {
+		return
+	}
+	s.registerIP(ip, owner, user, queue)
 }
 
 func (s *Server) AuthenticatedUsername(address netip.Addr) string {
@@ -1134,6 +1185,12 @@ func (s *Server) handle(ctx context.Context, sink *serverUDPSink, pkt []byte, ad
 			if now := time.Now().UnixNano(); now-ss.kaAnswered.Load() > int64(500*time.Millisecond) {
 				ss.kaAnswered.Store(now)
 				_, _ = s.writeUDPTo(ss, ss.link.KeepaliveOn(path), addr)
+				if s.handler != nil {
+					since := time.Now().Add(-s.cfg.failover() / 2)
+					for _, ip := range ss.inners() {
+						s.reclaimIP(ip, ss, ss.key.name, ss.queue, since)
+					}
+				}
 			}
 		case EventPortsAsk:
 			ports := s.sayPorts
@@ -1207,6 +1264,9 @@ func (s *Server) writeUp(ss *serverSession, pkt []byte) {
 	}
 	if src, _, ok := innerIPs(pkt); ok && ss.addInner(src) {
 		s.registerIP(src, ss, ss.key.name, ss.queue)
+	}
+	if s.fromClient(ss, pkt) {
+		return
 	}
 	b := makeInboundBuffer(pkt, s.handler.FrontHeadroom())
 	_ = s.handler.WriteInboundBuffers([]*buf.Buffer{b})
@@ -1820,7 +1880,7 @@ func (s *Server) ServeStreamConn(ctx context.Context, conn net.Conn) {
 			queue.Close()
 		}
 		for _, ip := range innerAddrs {
-			s.unregisterIP(ip, sc)
+			s.unregisterIP(ip, pulse)
 		}
 	}()
 	for {
@@ -1841,6 +1901,13 @@ func (s *Server) ServeStreamConn(ctx context.Context, conn net.Conn) {
 				}
 				continue
 			}
+			if ev.Type == EventKeepalive {
+				since := time.Now().Add(-s.cfg.failover() / 2)
+				for _, ip := range innerAddrs {
+					s.reclaimIP(ip, pulse, sk.name, queue, since)
+				}
+				continue
+			}
 			if ev.Type != EventData {
 				continue
 			}
@@ -1849,7 +1916,10 @@ func (s *Server) ServeStreamConn(ctx context.Context, conn net.Conn) {
 			}
 			if src, _, ok := innerIPs(ev.Data); ok && !slices.Contains(innerAddrs, src) && len(innerAddrs) < maxInnerAddrs {
 				innerAddrs = append(innerAddrs, src)
-				s.registerIP(src, sc, sk.name, queue)
+				s.registerIP(src, pulse, sk.name, queue)
+			}
+			if s.fromClient(pulse, ev.Data) {
+				continue
 			}
 			outBufs = append(outBufs, makeInboundBuffer(ev.Data, s.handler.FrontHeadroom()))
 		}

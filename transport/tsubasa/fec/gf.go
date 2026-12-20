@@ -15,6 +15,12 @@
 // instructions (kernel.go).
 package fec
 
+import (
+	"encoding/binary"
+	"sync"
+	"unsafe"
+)
+
 // The field's tables. They are initialised as variables, not in an init
 // function: the tables the kernels use are made from them, and a variable is
 // initialised after those it is made from, whatever file it stands in.
@@ -74,6 +80,82 @@ func addMul(dst, src []byte, c byte) {
 	}
 }
 
+// addSum does dsts[j] ^= coeffs[j][i]*srcs[i] over GF(256) for every
+// destination j and source i: the destinations of one length, the sources at
+// least as long, and all of them with room for whole runs of 64 bytes (laid
+// out by wideBuf and layOut), which a kernel that has sum reads and writes up
+// to. It keeps up to four destinations in registers while every source is
+// read once and added into all of them.
+func addSum(dsts, srcs, coeffs [][]byte) {
+	if len(dsts) == 0 || len(dsts[0]) == 0 || len(srcs) == 0 {
+		return
+	}
+	if k := best; k == nil || !k.sum {
+		for j, d := range dsts {
+			for i, s := range srcs {
+				addMul(d, s[:len(d)], coeffs[j][i])
+			}
+		}
+		return
+	}
+	sumBy(dsts, srcs, coeffs, wide(len(dsts[0])), 0)
+}
+
+// sumBy hands the destinations to the kernel that has sum four, two or one
+// at a time, cut to n bytes: the sources laid out where l is 0, else those of
+// length l among them where they are, each taken as the symbol layOut would
+// make of it, and the rest passed over (n is then wide(l+symLenHdr), and the
+// coefficients are of every source).
+func sumBy(dsts, srcs, coeffs [][]byte, n, l int) {
+	var group [4][]byte
+	for len(dsts) > 0 {
+		r := 1
+		if len(dsts) >= 4 {
+			r = 4
+		} else if len(dsts) >= 2 {
+			r = 2
+		}
+		for j := 0; j < r; j++ {
+			group[j] = dsts[j][:n]
+		}
+		sumRuns(group[:r], srcs, coeffs[:r], l)
+		dsts, coeffs = dsts[r:], coeffs[r:]
+	}
+}
+
+// wide is n rounded up to whole runs of 64 bytes.
+func wide(n int) int { return (n + 63) &^ 63 }
+
+// scratchPool keeps the room rebuilding lays the arrived sources out in.
+var scratchPool sync.Pool
+
+type scratchBuf struct {
+	raw []byte
+	b   []byte // n bytes of raw, the first at a multiple of 64
+}
+
+// scratch is n bytes of room, as wideBuf gives, kept for the next taker
+// once released.
+func scratch(n int) *scratchBuf {
+	sb, _ := scratchPool.Get().(*scratchBuf)
+	if sb == nil || cap(sb.raw) < n+63 {
+		sb = &scratchBuf{raw: make([]byte, n+63)}
+	}
+	off := int(-uintptr(unsafe.Pointer(unsafe.SliceData(sb.raw))) & 63)
+	sb.b = sb.raw[off : off+n]
+	return sb
+}
+
+func (sb *scratchBuf) release() { scratchPool.Put(sb) }
+
+// wideBuf is n bytes with room for whole runs of 64 after them, the first at
+// an address that is a multiple of 64.
+func wideBuf(n int) []byte {
+	b := make([]byte, wide(n)+63)
+	off := int(-uintptr(unsafe.Pointer(unsafe.SliceData(b))) & 63)
+	return b[off : off+n : off+wide(n)]
+}
+
 // scale does v[i] *= c over GF(256), in place.
 func scale(v []byte, c byte) {
 	if c == 1 {
@@ -126,23 +208,19 @@ func genCoeffs(seed uint32, n int) []byte {
 // multiplications make them no linear function of the seed: repairs behave as
 // random equations, as many as a generation needs.
 func genCoeffsMixed(seed uint32, n int) []byte {
+	const lo7 = 0x7f7f7f7f7f7f7f7f
 	x := uint64(seed) * 0x9e3779b97f4a7c15
-	out := make([]byte, n)
+	out := make([]byte, (n+7)&^7)
 	for i := 0; i < n; i += 8 {
 		x += 0x9e3779b97f4a7c15
 		z := x
 		z = (z ^ z>>30) * 0xbf58476d1ce4e5b9
 		z = (z ^ z>>27) * 0x94d049bb133111eb
 		z ^= z >> 31
-		for j := 0; j < 8 && i+j < n; j++ {
-			c := byte(z >> (8 * j))
-			if c == 0 {
-				c = 1
-			}
-			out[i+j] = c
-		}
+		zero := ^((z&lo7 + lo7) | z | lo7) // the top bit of each byte that is 0
+		binary.LittleEndian.PutUint64(out[i:], z|zero>>7)
 	}
-	return out
+	return out[:n]
 }
 
 // coeffsFor is the coefficient row of a repair under either scheme.

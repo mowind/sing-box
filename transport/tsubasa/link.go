@@ -471,9 +471,9 @@ func (l *Link) EncodeAcks() [][]byte {
 	if !l.acksOn.Load() {
 		return nil
 	}
-	now := time.Now()
 	var acks []FrameAck
 	l.rmu.Lock()
+	now := time.Now()
 	for i, p := range l.paths {
 		if !p.owed {
 			continue

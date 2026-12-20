@@ -501,4 +501,5 @@ func TestOptionJSONTags(t *testing.T) {
 	check(option.TsubasaServerEndpointOptions{}, "CarryPassword", "carry_password,omitempty")
 	check(option.TsubasaServerEndpointOptions{}, "CarryPSK", "carry_psk,omitempty")
 	check(option.TsubasaServerEndpointOptions{}, "ListenPortRange", "listen_port_range,omitempty")
+	check(option.TsubasaServerEndpointOptions{}, "ClientToClient", "client_to_client,omitempty")
 }

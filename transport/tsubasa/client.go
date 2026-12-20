@@ -126,6 +126,10 @@ type Client struct {
 	lastHS           time.Time
 	lastRX           time.Time
 	lastTX           time.Time
+	heard            uint64
+	kaSent           time.Time
+	kaAt             uint64
+	kaHeard          *Link
 	reading          *Link
 	tun              wireConn
 
@@ -1152,6 +1156,9 @@ func (c *Client) runDatagramSessionWith(conn0 wireConn, l *Link, fakeTCP bool) (
 	c.sessionOf = srvStr
 	c.lastHS = now
 	c.lastRX = now
+	c.kaSent = time.Time{}
+	c.kaAt = 0
+	c.kaHeard = nil
 	haveCalib, calWin, calMaxWire, calFakeTCP := c.haveCalib, c.calWin, c.calMaxWire, c.calFakeTCP
 	c.udpMu.Unlock()
 	c.mu.Unlock()
@@ -1513,6 +1520,9 @@ func (c *Client) handleUDPDatagram(rxBuf *[]byte, raw []byte, now time.Time, tun
 	if err != nil {
 		return false
 	}
+	c.mu.Lock()
+	c.heard++
+	c.mu.Unlock()
 	for _, ev := range evs {
 		switch ev.Type {
 		case EventData:
@@ -1526,6 +1536,9 @@ func (c *Client) handleUDPDatagram(rxBuf *[]byte, raw []byte, now time.Time, tun
 				return c.writeUDPWire(tun, w)
 			})
 		case EventKeepalive:
+			c.mu.Lock()
+			c.kaHeard = l
+			c.mu.Unlock()
 		case EventPorts:
 			if l != nil && ev.Ports != nil {
 				c.exp.heard(l, ev.Ports)
@@ -1776,6 +1789,26 @@ func (c *Client) keepaliveAndFailoverLoop(ctx context.Context, fakeTCP bool) (*a
 			if tun == nil || l == nil {
 				continue
 			}
+			c.mu.Lock()
+			waits := time.Duration(0)
+			if c.kaHeard == l && !c.kaSent.IsZero() && c.heard == c.kaAt {
+				waits = time.Since(c.kaSent)
+			}
+			gone := waits > max(failover, c.keepalive)
+			if gone {
+				c.kaSent = time.Time{}
+			}
+			c.mu.Unlock()
+			if gone {
+				if c.logger != nil {
+					c.logger.Info("tsubasa: path ", c.currentServer(), ": a keepalive unanswered for ", waits.Round(time.Millisecond), ", reconnecting")
+				}
+				c.reconnect(false)
+				continue
+			}
+			if waits > time.Second {
+				_ = c.writeUDPWire(tun, l.Keepalive())
+			}
 			lastTX := time.Unix(0, c.udpLastTX.Load())
 			lastRX := time.Unix(0, c.udpLastRX.Load())
 			loss, symbols := l.InboundLossSample()
@@ -1866,12 +1899,15 @@ func (c *Client) keepaliveAndFailoverLoop(ctx context.Context, fakeTCP bool) (*a
 			}
 			if aw == nil || aw.st != wireProbing {
 				if !lastRX.IsZero() {
+					c.mu.Lock()
+					appTX := c.lastTX
+					c.mu.Unlock()
 					sinceRX := now.Sub(lastRX)
-					sinceTX := now.Sub(lastTX)
-					if sinceRX > failover/2 && !lastTX.IsZero() && sinceTX < failover {
+					sinceTX := now.Sub(appTX)
+					if sinceRX > failover/2 && !appTX.IsZero() && sinceTX < failover {
 						_ = c.writeUDPWire(tun, l.Keepalive())
 					}
-					if sinceRX >= failover && !lastTX.IsZero() && sinceTX < failover {
+					if sinceRX >= failover && !appTX.IsZero() && sinceTX < failover {
 						rotate := len(c.servers) > 1
 						action := "reconnecting"
 						if rotate {
@@ -2168,6 +2204,9 @@ func (c *Client) runTCPSessionWith(sc *StreamConn, l *Link) (bool, wireConn, *Li
 		if err != nil {
 			continue
 		}
+		c.mu.Lock()
+		c.heard++
+		c.mu.Unlock()
 		pulse.heard(evs)
 		var pkts [][]byte
 		for _, ev := range evs {
@@ -2194,6 +2233,9 @@ func (c *Client) runTCPSessionWith(sc *StreamConn, l *Link) (bool, wireConn, *Li
 					return sc.WriteMsg(w)
 				})
 			case EventKeepalive:
+				c.mu.Lock()
+				c.kaHeard = l
+				c.mu.Unlock()
 			}
 		}
 		if len(pkts) > 0 {

@@ -136,8 +136,11 @@ type Config struct {
 	Measure  bool
 	FEC      FECConfig
 	Failover time.Duration
-	Obfs     bool
-	ObfsMode ObfsMode
+	// ClientToClient lets packets from one client be delivered to another
+	// client's inner address instead of being written to the device.
+	ClientToClient bool
+	Obfs           bool
+	ObfsMode       ObfsMode
 	// Look is how the wire looks to someone watching it. "": as Obfs says.
 	// "quic": a session opens as a browser's QUIC handshake and every packet
 	// after is a QUIC short-header packet; it takes the obfuscation's place,

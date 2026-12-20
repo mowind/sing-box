@@ -39,3 +39,6 @@ var kernels = []kernel{
 			mulNEON(&nibbles[c], unsafe.SliceData(dst), unsafe.SliceData(src), len(dst))
 		}},
 }
+
+// sumRuns is not called: no kernel here has sum.
+func sumRuns(dsts, srcs, coeffs [][]byte, l int) { panic("fec: no kernel adds many sources") }

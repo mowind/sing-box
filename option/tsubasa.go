@@ -101,6 +101,7 @@ type TsubasaServerEndpointOptions struct {
 	Users     []TsubasaServerUser        `json:"users,omitempty"`
 	Transport badoption.Listable[string] `json:"transport,omitempty" enum:"udp,tcp,faketcp"`
 	InboundTLSOptionsContainer
+	ClientToClient  bool                             `json:"client_to_client,omitempty"`
 	Address         badoption.Listable[netip.Prefix] `json:"address"`
 	IdleTimeout     badoption.Duration               `json:"idle_timeout,omitempty"`
 	Workers         int                              `json:"workers,omitempty"`

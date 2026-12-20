@@ -25,6 +25,7 @@ title: Tsubasa Server
   ],
   "workers": 1,
   "transport": ["udp"],
+  "client_to_client": false,
   "listen_port_range": "",
   "tls": {},
   "max_rate": "",
@@ -107,6 +108,10 @@ Number of Linux `SO_REUSEPORT` UDP receive workers (`>1` fans inbound UDP across
 ### transport
 
 Enabled listener transports: list of `udp`, `tcp`, and/or `faketcp` (FakeTCP wire carrying datagrams under TCP headers; on Linux raw socket IPv4, requires a non-zero port, `CAP_NET_RAW`, and `CAP_NET_ADMIN`; the server is Linux-only for fake-TCP, Windows clients dial it through WinDivert). Defaults to `["udp"]`. With `look`, a single transport must match the look: `udp` for `quic`; `tcp` or `faketcp` for `tls`.
++
+### client_to_client
++
+Let clients of this server reach each other: a packet from one client for another client's tunnel address is delivered to that client by the server itself instead of being written to the tunnel device, and streams to another client's address are allowed. When disabled (the default), such packets are dropped (with rate-limited logging) and such streams are refused. Relayed clients are treated like direct clients.
 
 ### listen_port_range
 

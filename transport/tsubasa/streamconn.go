@@ -150,4 +150,8 @@ func (p *streamPulse) heard(evs []Event) {
 	}
 }
 
+func (p *streamPulse) heardAt() time.Time {
+	return time.Unix(0, p.lastRX.Load())
+}
+
 func (p *streamPulse) wait() { p.wg.Wait() }

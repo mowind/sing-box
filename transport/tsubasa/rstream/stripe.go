@@ -309,8 +309,9 @@ type stripe struct {
 	done    bool          // whole at the far end, or nothing more to be done for it
 	touched bool          // something about it changed since it was last reviewed
 
-	block *fec.Block // its packets laid out for coding, once a repair is wanted
-	nextR int        // the next repair's index
+	block *fec.Block   // its packets laid out for coding, once a repair is wanted
+	nextR int          // the next repair's index
+	ready []fec.Repair // repairs made ahead of their sending, the next first
 
 	fly    int // packets of it on their way: numbered at or above the settled mark of the report that last spoke of it
 	must   int // packets of it with something that has to arrive
@@ -534,10 +535,20 @@ func (c *Conn) stripeWants(s *stripe) bool {
 	if s.done {
 		return false
 	}
-	if s.poke > 0 {
+	if c.stripeGrants(s, s.poke, s.repFly) {
 		return true
 	}
-	if s.aim > 0 && s.repFly < 4*len(s.members)+8 {
+	s.aim, s.ahead = 0, false
+	return false
+}
+
+// stripeGrants says whether a stripe with poke repairs to go whatever the
+// chances and fly on their way is to be sent one more (stripeWants).
+func (c *Conn) stripeGrants(s *stripe, poke, fly int) bool {
+	if poke > 0 {
+		return true
+	}
+	if s.aim > 0 && fly < 4*len(s.members)+8 {
 		srcs := 0
 		if s.ahead {
 			srcs = s.fly
@@ -552,12 +563,22 @@ func (c *Conn) stripeWants(s *stripe) bool {
 			// drops once in each cycle of probing, 1.3 % of the rate.
 			p = min(p, c.cc.lossDown)
 		}
-		if covered(p, s.need(), srcs, s.repFly) < s.aim {
+		if covered(p, s.need(), srcs, fly) < s.aim {
 			return true
 		}
 	}
-	s.aim, s.ahead = 0, false
 	return false
+}
+
+// stripeDue is how many repairs in a row a stripe is to be sent as things
+// stand, each counted on its way as it goes: at least one, and no more than
+// are best made at once (fec.Together).
+func (c *Conn) stripeDue(s *stripe) int {
+	n := 1
+	for n < fec.Together() && c.stripeGrants(s, s.poke-n, s.repFly+n) {
+		n++
+	}
+	return n
 }
 
 func (c *Conn) touch(s *stripe) {
@@ -634,7 +655,7 @@ func (c *Conn) stripeDone(s *stripe) {
 	for _, p := range s.members {
 		p.b = nil
 	}
-	s.members, s.reps, s.block = nil, nil, nil
+	s.members, s.reps, s.block, s.ready = nil, nil, nil, nil
 }
 
 // stripeOwing is the oldest stripe to be sent a repair now, if any.
@@ -698,7 +719,11 @@ func (c *Conn) stripeRepair(s *stripe) (seed uint32, sym []byte) {
 		}
 		c.repaired++
 	}
-	seed, sym = s.block.Repair(s.nextR)
+	if len(s.ready) == 0 {
+		s.ready = s.block.Repairs(s.nextR, c.stripeDue(s))
+	}
+	seed, sym = s.ready[0].Seed, s.ready[0].Coded
+	s.ready = s.ready[1:]
 	s.nextR++
 	return seed, sym
 }
