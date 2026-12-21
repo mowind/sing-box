@@ -180,16 +180,15 @@ func appendReset(b []byte, id uint64, code byte) []byte {
 	return append(b, code)
 }
 
-// parsePacket splits a packet into its number, how far below that the
-// sender's watermark is, and its frames.
-func parsePacket(p []byte) (pn, below uint64, frames []frame, err error) {
-	return parsePacketInto(p, nil)
-}
+// A STREAM and its MEMBER often fill a packet. Leave room for a TALLY
+// and a SEEN too. Longer lists grow by append as before.
+const inlineFrames = 4
 
-// parsePacketInto is parsePacket, appending the frames to dst.
-func parsePacketInto(p []byte, dst []frame) (pn, below uint64, frames []frame, err error) {
+// parsePacketInto splits a packet into its number, how far below that the
+// sender's watermark is, and its frames. The frames may alias scratch.
+func parsePacketInto(p []byte, scratch []frame) (pn, below uint64, frames []frame, err error) {
 	r := &reader{b: p}
-	out := dst[:0]
+	out := scratch[:0]
 	if len(p) > 0 && p[0] == 0 {
 		r.byte()
 		n := r.uv()
@@ -200,6 +199,9 @@ func parsePacketInto(p []byte, dst []frame) (pn, below uint64, frames []frame, e
 			return 0, 0, nil, err
 		}
 		if r.b = r.b[n:]; len(r.b) == 0 {
+			if len(out) == 0 {
+				return 0, 0, nil, nil
+			}
 			return 0, 0, out, nil // reports alone
 		}
 	}
@@ -210,6 +212,9 @@ func parsePacketInto(p []byte, dst []frame) (pn, below uint64, frames []frame, e
 	}
 	if out, err = parseFrames(r, out, false); err != nil {
 		return 0, 0, nil, err
+	}
+	if len(out) == 0 {
+		return pn, below, nil, nil
 	}
 	return pn, below, out, nil
 }

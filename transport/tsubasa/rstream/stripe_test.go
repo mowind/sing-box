@@ -1144,3 +1144,74 @@ func TestTheLastWatermarkArrivesThoughItsPacketIsLost(t *testing.T) {
 	h.trip(nil, nil)
 	h.clean("after the ping")
 }
+
+// A stripe the far end holds every packet of, behind a hole before it, is
+// reported by its count, not as whole: the far end has not heard how many
+// it has. What its packets carried is acknowledged on that report, whether
+// the stripe has closed or not, and the stream it ends is let go; a count
+// short of the stripe's acknowledges nothing. (Found by aborkun, pull request
+// 16.)
+func TestAStripeHeldByItsCountAcknowledgesWhatItCarried(t *testing.T) {
+	for _, closed := range []bool{true, false} {
+		h := newHand(t, false)
+		s, err := h.a.Open("x:1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.turn(h.a) // the open, in a stripe of its own, lost
+		h.wait(stripeQuiet)
+		h.turn(h.a)
+		h.ab = nil
+		data := randomBytes(2400)
+		if _, err := s.Write(data); err != nil {
+			t.Fatal(err)
+		}
+		_ = s.CloseWrite()
+		h.turn(h.a)
+		st := h.a.stripes[len(h.a.stripes)-1]
+		if closed {
+			h.wait(stripeQuiet)
+			h.turn(h.a)
+		}
+		h.wait(20 * time.Millisecond)
+		h.deliver(h.b, nil)
+		h.wait(100 * time.Millisecond)
+		h.turn(h.b)
+		h.wait(20 * time.Millisecond)
+		h.deliver(h.a, nil)
+		s.mu.Lock()
+		unacked, finAcked := s.unacked, s.finAcked
+		s.mu.Unlock()
+		if st.got != st.k || st.closed != closed || unacked != 0 || !finAcked {
+			t.Fatalf("closed %v: held %d of %d, closed %v, %d bytes unacknowledged, end acknowledged %v",
+				closed, st.got, st.k, st.closed, unacked, finAcked)
+		}
+		for i := 0; i < 4; i++ {
+			h.wait(50 * time.Millisecond)
+			h.trip(nil, nil)
+		}
+		peer := h.peer()
+		if got := taken(peer); string(got) != string(data) {
+			t.Fatalf("closed %v: the peer read %d of %d bytes", closed, len(got), len(data))
+		}
+		_ = peer.Close()
+		_ = s.Close()
+		for i := 0; i < 4; i++ {
+			h.wait(50 * time.Millisecond)
+			h.trip(nil, nil)
+			h.a.reap()
+		}
+		h.a.mu.Lock()
+		left := len(h.a.streams)
+		h.a.mu.Unlock()
+		if left != 0 {
+			t.Fatalf("closed %v: %d streams kept after both ends closed", closed, left)
+		}
+	}
+	h := newHand(t, false)
+	p0, p1 := &sentPacket{pn: 1}, &sentPacket{pn: 2}
+	h.a.stripeCount(&stripe{first: 1, k: 2, closed: true, members: []*sentPacket{p0, p1}}, 1, 0, 3)
+	if p0.in || p1.in {
+		t.Fatal("a count of one of two packets took a packet to be there")
+	}
+}

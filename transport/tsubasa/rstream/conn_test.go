@@ -146,6 +146,27 @@ type pathSpec struct {
 	queueLimit time.Duration
 }
 
+// fresh is what c publishes at the end of a turn of its loop that ends after
+// the call, so it counts all that had happened by then. Stats is what the
+// loop published at the end of its last turn, and a reader the turn woke with
+// data can get there first: on a slow machine it read the turn before's.
+func fresh(t testing.TB, c *Conn) Stats {
+	t.Helper()
+	turns := func(st Stats) uint64 { return st.Turns[0] + st.Turns[1] + st.Turns[2] }
+	before := turns(c.Stats())
+	select {
+	case c.wake <- struct{}{}:
+	default:
+	}
+	for until := time.Now().Add(5 * time.Second); time.Now().Before(until); time.Sleep(time.Millisecond) {
+		if st := c.Stats(); turns(st) > before {
+			return st
+		}
+	}
+	t.Fatal("the connection's loop took no turn in 5 s")
+	return Stats{}
+}
+
 // pair connects a client and a server over two simLinks.
 func pair(t testing.TB, p pathSpec, mut func(*Config)) (*Conn, *Conn, *simLink, *simLink) {
 	t.Helper()
@@ -737,8 +758,7 @@ func TestTailRepairRebuildsALostTail(t *testing.T) {
 		if repair {
 			lastTailDump = [2]string{cl.Dump(), sv.Dump()}
 		}
-		time.Sleep(20 * time.Millisecond) // for the loop to publish its counts
-		rebuilt := sv.Stats().Rebuilt
+		rebuilt := fresh(t, sv).Rebuilt
 		cl.Close()
 		sv.Close()
 		return took, rebuilt
@@ -1239,8 +1259,7 @@ func rebuiltResponses(t *testing.T) string {
 			t.Fatalf("response %d: %v", i, err)
 		}
 	}
-	time.Sleep(20 * time.Millisecond)
-	st, rebuilt := sv.Stats(), cl.Stats().Rebuilt
+	st, rebuilt := fresh(t, sv), fresh(t, cl).Rebuilt
 	t.Logf("20 responses of 64 kB at 15%% loss: %d found lost, %d rebuilt by repairs, %d taken for reordering", st.Lost, rebuilt, st.Spurious)
 	if rebuilt == 0 {
 		t.Fatal("no packet was rebuilt: the test checks nothing")
@@ -1474,12 +1493,12 @@ func TestNothingIsSentTwice(t *testing.T) {
 	if err != nil || !bytes.Equal(got, data) {
 		t.Fatalf("read %d bytes: %v", len(got), err)
 	}
+	st, rebuilt := fresh(t, cl), fresh(t, sv).Rebuilt
 	up.mu.Lock()
 	defer up.mu.Unlock()
-	st := cl.Stats()
-	t.Logf("the packet with the data at %d lost, and %d of the repairs after it: %d repairs sent, %d packets rebuilt at the far end", target, repairsLost, st.Repairs, sv.Stats().Rebuilt)
-	if target == 0 || repairsLost != 5 || sv.Stats().Rebuilt == 0 {
-		t.Fatalf("the test lost nothing: target %d, %d repairs lost, %d rebuilt", target, repairsLost, sv.Stats().Rebuilt)
+	t.Logf("the packet with the data at %d lost, and %d of the repairs after it: %d repairs sent, %d packets rebuilt at the far end", target, repairsLost, st.Repairs, rebuilt)
+	if target == 0 || repairsLost != 5 || rebuilt == 0 {
+		t.Fatalf("the test lost nothing: target %d, %d repairs lost, %d rebuilt", target, repairsLost, rebuilt)
 	}
 	for off, n := range carried {
 		if n != 1 {
@@ -1552,8 +1571,7 @@ func TestRepairsAreTriedAgainWhenSlowPacketsArrive(t *testing.T) {
 	rebuilt0 := cl.Stats().Rebuilt
 	_, _ = s.Write([]byte{1})
 	took := get()
-	time.Sleep(20 * time.Millisecond)
-	rebuilt := cl.Stats().Rebuilt - rebuilt0
+	rebuilt := fresh(t, cl).Rebuilt - rebuilt0
 	t.Logf("64 kB response, one packet lost and twenty held 40 ms: %v, %d rebuilt", took.Round(time.Millisecond), rebuilt)
 	// The held packets come 40 ms late (with the repairs, the last of them
 	// need not); the lost one, sent again, would take a round trip and more

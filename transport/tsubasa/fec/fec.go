@@ -134,6 +134,11 @@ func (e *Encoder) clock() time.Time {
 // (generation, index). The caller transmits the payload verbatim with this tag.
 func (e *Encoder) AddSource(payload []byte) (gen uint32, idx int) {
 	gen, idx = e.gen, len(e.cur)
+	if idx < cap(e.cur) {
+		e.cur = e.cur[:idx+1]
+		e.cur[idx] = append(e.cur[idx][:0], payload...)
+		return gen, idx
+	}
 	e.cur = append(e.cur, append([]byte(nil), payload...))
 	return gen, idx
 }
@@ -153,12 +158,7 @@ func (e *Encoder) Seal(n int) (metas []RepairMeta, coded [][]byte) {
 	}
 	E := symbolSize(e.cur)
 	if n > 0 {
-		tmp := make([]byte, E)
-		for r := 0; r < n; r++ {
-			m, c := encodeRepair(e.gen, r, e.cur, E, tmp, e.Mixed)
-			metas = append(metas, m)
-			coded = append(coded, c)
-		}
+		metas, coded = encodeRepairs(e.gen, 0, n, e.cur, E, e.Mixed)
 	}
 	if e.keepGens > 0 {
 		sg := sealedGen{gen: e.gen, src: e.cur, e: E, nextR: n, at: e.clock()}
@@ -193,13 +193,8 @@ func (e *Encoder) MoreRepairs(gen uint32, n int) (metas []RepairMeta, coded [][]
 	if n <= 0 {
 		return nil, nil
 	}
-	tmp := make([]byte, sg.e)
-	for i := 0; i < n; i++ {
-		m, c := encodeRepair(sg.gen, sg.nextR, sg.src, sg.e, tmp, e.Mixed)
-		sg.nextR++
-		metas = append(metas, m)
-		coded = append(coded, c)
-	}
+	metas, coded = encodeRepairs(sg.gen, sg.nextR, n, sg.src, sg.e, e.Mixed)
+	sg.nextR += n
 	return metas, coded
 }
 
@@ -274,24 +269,36 @@ func repairSeed(gen uint32, r int) uint32 {
 	return uint32(z)
 }
 
-// encodeRepair builds repair r of a generation: a random linear combination of its
-// sources, each length-prefixed and zero-extended to E bytes. tmp is scratch space
-// of at least E bytes.
-func encodeRepair(gen uint32, r int, src [][]byte, E int, tmp []byte, mixed bool) (RepairMeta, []byte) {
+// encodeRepairs builds n repairs of a generation starting at index startR: each
+// is a random linear combination of its sources, length-prefixed and
+// zero-extended to E bytes.
+func encodeRepairs(gen uint32, startR, n int, src [][]byte, E int, mixed bool) ([]RepairMeta, [][]byte) {
 	k := len(src)
-	seed := repairSeed(gen, r)
-	c := make([]byte, E)
-	coeffs := coeffsFor(seed, k, mixed)
-	tmp = tmp[:E]
-	for i, s := range src {
-		for j := range tmp {
-			tmp[j] = 0
-		}
-		binary.BigEndian.PutUint16(tmp[0:symLenHdr], uint16(len(s)))
-		copy(tmp[symLenHdr:], s)
-		addMul(c, tmp, coeffs[i])
+	metas := make([]RepairMeta, n)
+	coded := make([][]byte, n)
+	buf := make([]byte, n*E)
+	var cbuf [64]byte
+	var coeffs []byte
+	if k <= len(cbuf) {
+		coeffs = cbuf[:k]
+	} else {
+		coeffs = make([]byte, k)
 	}
-	return RepairMeta{Gen: gen, K: uint16(k), E: uint16(E), Seed: seed, Mixed: mixed}, c
+	for i := 0; i < n; i++ {
+		seed := repairSeed(gen, startR+i)
+		fillCoeffs(coeffs, seed, mixed)
+		c := buf[i*E : (i+1)*E : (i+1)*E]
+		for j, s := range src {
+			f := coeffs[j]
+			row := &gfMul[f]
+			c[0] ^= row[byte(len(s)>>8)]
+			c[1] ^= row[byte(len(s))]
+			addMul(c[symLenHdr:symLenHdr+len(s)], s, f)
+		}
+		metas[i] = RepairMeta{Gen: gen, K: uint16(k), E: uint16(E), Seed: seed, Mixed: mixed}
+		coded[i] = c
+	}
+	return metas, coded
 }
 
 // ---- Sizing protection for the tail ----------------------------------------

@@ -697,8 +697,8 @@ func (c *Conn) flushWakes() {
 // ---- receiving ----
 
 func (c *Conn) onPacket(p []byte, now time.Time) {
-	var framesBuf [4]frame
-	pn, below, frames, err := parsePacketInto(p, framesBuf[:0])
+	var scratch [inlineFrames]frame
+	pn, below, frames, err := parsePacketInto(p, scratch[:])
 	if err != nil || below > pn {
 		return
 	}
@@ -794,7 +794,8 @@ func memberOf(pn uint64, frames []frame) (first uint64, index int) {
 // onRebuilt takes a packet rebuilt from repairs. It has reached this end,
 // but the path lost it: it is not acknowledged as one that arrived.
 func (c *Conn) onRebuilt(b []byte, now time.Time) {
-	pn, _, frames, err := parsePacket(b)
+	var scratch [inlineFrames]frame
+	pn, _, frames, err := parsePacketInto(b, scratch[:])
 	if err != nil || c.store.got(pn) || !c.store.put(pn, nil, 0, 0) { // its stripe is whole: where it was in it no longer matters
 		return
 	}

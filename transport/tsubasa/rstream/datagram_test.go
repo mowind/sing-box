@@ -129,15 +129,15 @@ func TestLostDatagramsAreNotSentAgain(t *testing.T) {
 		up.mu.Lock()
 		sent := up.sent
 		up.mu.Unlock()
-		st := cl.Stats()
+		st, rebuilt := fresh(t, cl), fresh(t, sv).Rebuilt
 		t.Logf("repair %v: %d of 300 datagrams arrived; %d packets sent, %d found lost, %d rebuilt at the far end",
-			repair, len(got), sent, st.Lost, sv.Stats().Rebuilt)
+			repair, len(got), sent, st.Lost, rebuilt)
 		if !repair && (len(got) < 200 || len(got) > 270) {
 			t.Fatalf("%d of 300 arrived on a path losing a fifth, nothing sent again", len(got))
 		}
 		// The loss estimate is still rising this early, and the repairs are
 		// sized by it: some are rebuilt, not all.
-		if rebuilt := sv.Stats().Rebuilt; repair && rebuilt == 0 {
+		if repair && rebuilt == 0 {
 			t.Fatalf("with tail repairs, nothing rebuilt (%d of 300 arrived)", len(got))
 		}
 	}

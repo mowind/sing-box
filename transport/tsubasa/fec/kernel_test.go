@@ -294,7 +294,13 @@ func BenchmarkAddMul(b *testing.B) {
 }
 
 // BenchmarkSeal is a generation's repairs: k sources of 1200 bytes, r repairs.
-func BenchmarkSeal(b *testing.B) {
+func BenchmarkSeal(b *testing.B) { benchSeal(b, false) }
+
+// BenchmarkSealReuse is BenchmarkSeal reusing one Encoder across generations
+// (steady-state non-HARQ path).
+func BenchmarkSealReuse(b *testing.B) { benchSeal(b, true) }
+
+func benchSeal(b *testing.B, reuse bool) {
 	old := best
 	defer func() { best = old }()
 	choices := []*kernel{nil}
@@ -317,14 +323,21 @@ func BenchmarkSeal(b *testing.B) {
 					srcs[i] = make([]byte, 1200)
 					rng.Read(srcs[i])
 				}
+				var enc *Encoder
+				if reuse {
+					enc = NewEncoder()
+				}
 				b.SetBytes(int64(kr[0] * 1200))
 				b.ResetTimer()
 				for i := 0; i < b.N; i++ {
-					enc := NewEncoder()
-					for _, s := range srcs {
-						enc.AddSource(s)
+					e := enc
+					if e == nil {
+						e = NewEncoder()
 					}
-					enc.Seal(kr[1])
+					for _, s := range srcs {
+						e.AddSource(s)
+					}
+					e.Seal(kr[1])
 				}
 			})
 		}
@@ -479,6 +492,11 @@ func TestMixedCoefficientsAreTheLoopsOwn(t *testing.T) {
 		want, got := loop(seed, n), genCoeffsMixed(seed, n)
 		if !bytes.Equal(got, want) {
 			t.Fatalf("seed %d, %d coefficients: %x, want %x", seed, n, got, want)
+		}
+		buf := make([]byte, n)
+		fillCoeffsMixed(buf, seed)
+		if !bytes.Equal(buf, want) {
+			t.Fatalf("seed %d, fillCoeffsMixed %d coefficients: %x, want %x", seed, n, buf, want)
 		}
 		zeros += bytes.Count(want, []byte{1})
 	}

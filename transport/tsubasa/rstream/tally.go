@@ -488,6 +488,11 @@ func (c *Conn) stripesHeld(t *tally, now time.Time) {
 // up are on their way still, for all the sender knows.
 func (c *Conn) stripeCount(s *stripe, packets, repairs int, settled uint64) {
 	s.got, s.repGot = min(packets, s.k), repairs
+	if s.got == s.k {
+		for _, p := range s.members {
+			c.memberIn(p)
+		}
+	}
 	s.fly = len(s.members) - sort.Search(len(s.members), func(i int) bool { return s.members[i].pn >= settled })
 	s.repFly = len(s.reps) - sort.Search(len(s.reps), func(i int) bool { return s.reps[i].pn >= settled })
 	c.touch(s)
