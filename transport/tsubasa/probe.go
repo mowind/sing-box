@@ -117,26 +117,36 @@ func (c *Client) Probe(ctx context.Context) (time.Duration, error) {
 	case "tcp":
 		return Probe(ctx, c.dialer, srv, c.cfg, "tcp", c.tlsConfig)
 	case "faketcp":
-		return Probe(ctx, c.dialer, srv, c.cfg, "faketcp", nil)
+		return Probe(ctx, c.dialer, c.probeServer(srv, false), c.cfg, "faketcp", nil)
 	case "auto", "faketcp-auto":
 		udpCtx := ctx
 		var cancel context.CancelFunc
 		if c.autoUDPTimeout > 0 {
 			udpCtx, cancel = context.WithTimeout(ctx, c.autoUDPTimeout)
 		}
-		rtt, err := Probe(udpCtx, c.dialer, srv, c.cfg, "udp", nil)
+		rtt, err := Probe(udpCtx, c.dialer, c.probeServer(srv, true), c.cfg, "udp", nil)
 		if cancel != nil {
 			cancel()
 		}
 		if err == nil || ctx.Err() != nil {
 			return rtt, err
 		}
-		fallbackTP := "tcp"
 		if c.transport == "faketcp-auto" {
-			fallbackTP = "faketcp"
+			return Probe(ctx, c.dialer, c.probeServer(srv, false), c.cfg, "faketcp", nil)
 		}
-		return Probe(ctx, c.dialer, srv, c.cfg, fallbackTP, c.tlsConfig)
+		return Probe(ctx, c.dialer, srv, c.cfg, "tcp", c.tlsConfig)
 	default:
-		return Probe(ctx, c.dialer, srv, c.cfg, "udp", nil)
+		return Probe(ctx, c.dialer, c.probeServer(srv, true), c.cfg, "udp", nil)
 	}
+}
+
+// probeServer is the address a probe dials: the plan's port when it has one,
+// or a fresh draw from the static range when useRange is set, without touching
+// the session's failure rotation. FakeTCP passes false: it ignores the static
+// range but shares the server's announced ports.
+func (c *Client) probeServer(server M.Socksaddr, useRange bool) M.Socksaddr {
+	if port := c.probePort(server.String(), useRange); port != 0 {
+		server.Port = port
+	}
+	return server
 }

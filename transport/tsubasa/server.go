@@ -159,7 +159,7 @@ func newKeyring(cfg Config) *keyring {
 		case cfg.lookQUIC():
 			sk.obf = mimic.NewDataShaper(psk, false)
 		case cfg.Obfs:
-			sk.obf = NewObfuscator(psk, cfg.ObfsMode)
+			sk.obf = NewObfuscator(psk, cfg.obfsMode())
 		}
 		k.keys = append(k.keys, sk)
 		psks = append(psks, psk)

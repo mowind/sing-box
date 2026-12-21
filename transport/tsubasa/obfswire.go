@@ -90,10 +90,12 @@ func (w *obfsWire) Close() error                      { return w.c.Close() }
 
 // obfsMode maps the configuration to an obfs mode.
 func (c Config) obfsMode() ObfsMode {
-	if c.ObfsMode == ObfsModeTLS {
-		return ObfsModeTLS
+	switch c.ObfsMode {
+	case ObfsModeTLS, ObfsModeQUIC, ObfsModeDTLS:
+		return c.ObfsMode
+	default:
+		return ObfsModePlain
 	}
-	return ObfsModePlain
 }
 
 // newObf builds the Obfuscator an initiator OWNS across re-handshakes, so an

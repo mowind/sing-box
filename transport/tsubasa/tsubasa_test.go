@@ -3,10 +3,12 @@ package tsubasa
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"io"
 	"math"
 	"math/rand"
 	"net"
@@ -196,6 +198,115 @@ func TestObfsModesAndPeekSID(t *testing.T) {
 	wrong := NewObfuscator(DerivePSKCached("other"), ObfsModeTLS)
 	if bad, err := wrong.Unwrap(wTLS); err == nil && bytes.Equal(bad, pkt) {
 		t.Fatal("wrong PSK unwrapped original plaintext")
+	}
+}
+
+func testObfsCIDMask(psk []byte) [4]byte {
+	h := sha256.Sum256(append([]byte("tsubasa-cid-v1\x00"), psk...))
+	var mask [4]byte
+	copy(mask[:], h[:4])
+	return mask
+}
+
+func TestObfsQUICAndDTLS(t *testing.T) {
+	psk := DerivePSKCached("obfs-quic-dtls-test")
+	mask := testObfsCIDMask(psk)
+	pkt := make([]byte, 32)
+	binary.BigEndian.PutUint32(pkt[:4], 0xdeadbeef)
+	copy(pkt[4:], "payload-bytes")
+
+	for _, tc := range []struct {
+		name string
+		mode ObfsMode
+	}{
+		{"quic", ObfsModeQUIC},
+		{"dtls", ObfsModeDTLS},
+	} {
+		obf := NewObfuscator(psk, tc.mode)
+		wrapped := obf.Wrap(pkt)
+		switch tc.mode {
+		case ObfsModeQUIC:
+			if wrapped[0]&0xc0 != 0x40 {
+				t.Fatalf("QUIC short header byte %#x does not have form 0 and fixed bit 1", wrapped[0])
+			}
+			for i := 0; i < 4; i++ {
+				want := pkt[i] ^ mask[i]
+				if wrapped[1+i] != want {
+					t.Fatalf("QUIC DCID byte %d = %#x, want %#x", i, wrapped[1+i], want)
+				}
+			}
+		case ObfsModeDTLS:
+			want := []byte{0x17, 0xfe, 0xfd, 0x00, 0x01}
+			if !bytes.Equal(wrapped[:5], want) {
+				t.Fatalf("DTLS header = %x, want %x", wrapped[:5], want)
+			}
+		}
+		sid, ok := obf.PeekSID(wrapped)
+		if !ok || sid != 0xdeadbeef {
+			t.Fatalf("%s PeekSID = (%#x, %v)", tc.name, sid, ok)
+		}
+		raw, err := obf.Unwrap(wrapped)
+		if err != nil || !bytes.Equal(raw, pkt) {
+			t.Fatalf("%s unwrap failed: %v", tc.name, err)
+		}
+	}
+}
+
+func TestObfsQUICHandshakeDCIDIsRandom(t *testing.T) {
+	psk := DerivePSKCached("obfs-quic-handshake-test")
+	mask := testObfsCIDMask(psk)
+	obf := NewObfuscator(psk, ObfsModeQUIC)
+	handshake := make([]byte, 32)
+	first := obf.Wrap(handshake)
+	second := obf.Wrap(handshake)
+	if first[0]&0xc0 != 0x40 {
+		t.Fatalf("QUIC short header byte %#x does not have form 0 and fixed bit 1", first[0])
+	}
+	if bytes.Equal(first[1:5], mask[:]) {
+		t.Fatalf("sid=0 used the session-ID-derived DCID %x instead of a fresh random one", first[1:5])
+	}
+	if bytes.Equal(first[1:5], second[1:5]) {
+		t.Fatalf("two sid=0 handshakes used the same DCID %x", first[1:5])
+	}
+	sid, ok := obf.PeekSID(first)
+	if !ok || sid != 0 {
+		t.Fatalf("handshake PeekSID = (%#x, %v)", sid, ok)
+	}
+	raw, err := obf.Unwrap(first)
+	if err != nil || !bytes.Equal(raw, handshake) {
+		t.Fatalf("handshake unwrap failed: %v", err)
+	}
+}
+
+func TestObfsConfigModes(t *testing.T) {
+	psk := DerivePSKCached("obfs-config-test")
+	for _, mode := range []ObfsMode{ObfsModePlain, ObfsModeTLS, ObfsModeQUIC, ObfsModeDTLS} {
+		cfg := Config{
+			PSK:      psk,
+			Win:      Window{Lo: 200, Hi: 300},
+			MaxWire:  DefaultWireMTU,
+			Policy:   PolicyAuto,
+			Obfs:     true,
+			ObfsMode: mode,
+		}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("mode %s: %v", mode, err)
+		}
+		parsed, err := ParseObfsMode(mode.String())
+		if err != nil || parsed != mode {
+			t.Fatalf("ParseObfsMode(%q) = (%v, %v), want %v", mode.String(), parsed, err, mode)
+		}
+	}
+	cfg := Config{
+		PSK:      psk,
+		Win:      Window{Lo: 200, Hi: 300},
+		MaxWire:  DefaultWireMTU,
+		Policy:   PolicyAuto,
+		Obfs:     true,
+		ObfsMode: ObfsMode(99),
+	}
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("invalid obfs mode was accepted")
 	}
 }
 
@@ -586,14 +697,13 @@ func TestUDPWriteLinkPathRouting(t *testing.T) {
 
 func TestObfsWrapInPlaceAndInto(t *testing.T) {
 	psk := DerivePSKCached("obfs-inplace-secret")
-	for _, mode := range []ObfsMode{ObfsModePlain, ObfsModeTLS} {
+	mask := testObfsCIDMask(psk)
+	for _, mode := range []ObfsMode{ObfsModePlain, ObfsModeTLS, ObfsModeQUIC, ObfsModeDTLS} {
 		obf := NewObfuscator(psk, mode)
 		payload := bytes.Repeat([]byte("tsubasa-obfs-payload-"), 20)
 
 		wInto := obf.WrapInto(make([]byte, 0, ObfsOverhead+len(payload)), payload)
-		if mode == ObfsModeTLS && (wInto[0] != 0x17 || wInto[1] != 0x03 || wInto[2] != 0x03) {
-			t.Fatalf("WrapInto missing TLS header: %x", wInto[:5])
-		}
+		assertObfsHeader(t, "WrapInto", wInto, payload, mode, mask)
 		gotInto, err := obf.Unwrap(wInto)
 		if err != nil || !bytes.Equal(gotInto, payload) {
 			t.Fatalf("WrapInto unwrap mismatch: err=%v len=%d", err, len(gotInto))
@@ -602,12 +712,33 @@ func TestObfsWrapInPlaceAndInto(t *testing.T) {
 		buf := make([]byte, ObfsOverhead+len(payload))
 		copy(buf[ObfsOverhead:], payload)
 		wInPlace := obf.WrapInPlace(buf)
-		if mode == ObfsModeTLS && (wInPlace[0] != 0x17 || wInPlace[1] != 0x03 || wInPlace[2] != 0x03) {
-			t.Fatalf("WrapInPlace missing TLS header: %x", wInPlace[:5])
-		}
+		assertObfsHeader(t, "WrapInPlace", wInPlace, payload, mode, mask)
 		gotInPlace, err := obf.UnwrapInPlace(wInPlace)
 		if err != nil || !bytes.Equal(gotInPlace, payload) {
 			t.Fatalf("WrapInPlace unwrap mismatch: err=%v len=%d", err, len(gotInPlace))
+		}
+	}
+}
+
+func assertObfsHeader(t *testing.T, label string, wrapped, payload []byte, mode ObfsMode, mask [4]byte) {
+	t.Helper()
+	switch mode {
+	case ObfsModeTLS:
+		if wrapped[0] != 0x17 || wrapped[1] != 0x03 || wrapped[2] != 0x03 {
+			t.Fatalf("%s missing TLS header: %x", label, wrapped[:5])
+		}
+	case ObfsModeQUIC:
+		if wrapped[0]&0xc0 != 0x40 {
+			t.Fatalf("%s QUIC short header byte: %#x", label, wrapped[0])
+		}
+		for i := 0; i < 4; i++ {
+			if wrapped[1+i] != payload[i]^mask[i] {
+				t.Fatalf("%s QUIC DCID byte %d = %#x, want %#x", label, i, wrapped[1+i], payload[i]^mask[i])
+			}
+		}
+	case ObfsModeDTLS:
+		if !bytes.Equal(wrapped[:5], []byte{0x17, 0xfe, 0xfd, 0x00, 0x01}) {
+			t.Fatalf("%s missing DTLS header: %x", label, wrapped[:5])
 		}
 	}
 }
@@ -1054,13 +1185,16 @@ func (echoStreamHandler) NewStreamConnection(_ context.Context, _ string, conn n
 
 func newEchoUDPPair(t *testing.T) (*Server, *Client) {
 	t.Helper()
-	psk := DerivePSKCached("drain-test-secret")
-	cfg := Config{
-		PSK:       psk,
+	return newEchoUDPPairWithConfig(t, Config{
+		PSK:       DerivePSKCached("drain-test-secret"),
 		DisablePQ: true,
 		Streams:   true,
 		Logger:    logger.NOP(),
-	}
+	})
+}
+
+func newEchoUDPPairWithConfig(t *testing.T, cfg Config) (*Server, *Client) {
+	t.Helper()
 	srv, err := NewServer(ServerOptions{
 		Context: context.Background(),
 		Logger:  logger.NOP(),
@@ -1108,6 +1242,47 @@ func newEchoUDPPair(t *testing.T) (*Server, *Client) {
 		t.Fatalf("WaitReady failed: %v", err)
 	}
 	return srv, cli
+}
+
+func TestClientServerObfsModes(t *testing.T) {
+	psk := DerivePSKCached("obfs-e2e-secret")
+	for _, tc := range []struct {
+		name string
+		mode ObfsMode
+	}{
+		{"plain", ObfsModePlain},
+		{"tls", ObfsModeTLS},
+		{"quic", ObfsModeQUIC},
+		{"dtls", ObfsModeDTLS},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Config{
+				PSK:       psk,
+				DisablePQ: true,
+				Streams:   true,
+				Obfs:      true,
+				ObfsMode:  tc.mode,
+				Logger:    logger.NOP(),
+			}
+			_, cli := newEchoUDPPairWithConfig(t, cfg)
+			stream, err := cli.OpenStream("example.com:80")
+			if err != nil {
+				t.Fatalf("OpenStream failed: %v", err)
+			}
+			defer stream.Close()
+			payload := []byte("obfs-" + tc.name)
+			if _, err = stream.Write(payload); err != nil {
+				t.Fatalf("stream Write failed: %v", err)
+			}
+			got := make([]byte, len(payload))
+			if _, err = io.ReadFull(stream, got); err != nil {
+				t.Fatalf("stream Read failed: %v", err)
+			}
+			if !bytes.Equal(got, payload) {
+				t.Fatalf("echo = %q, want %q", got, payload)
+			}
+		})
+	}
 }
 
 func TestClientDrainIdleImmediate(t *testing.T) {

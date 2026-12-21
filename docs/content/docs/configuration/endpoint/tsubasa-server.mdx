@@ -191,7 +191,7 @@ Disable post-quantum ML-KEM-768 key upgrade after handshake.
 
 ### obfs
 
-Outer UDP obfuscation settings (`none` or `tls` 5-byte record header prefix). `obfs.enabled` must match the client; `obfs.prefix` is client-side only and does not need to match the server. Replaced by `look` when set; `obfs.enabled` cannot be combined with `look`. Listening on a non-loopback address without `obfs` or `look` logs a warning once.
+Outer UDP obfuscation settings. `prefix` selects the 5-byte header the server's wire begins with: `none` (random), `tls` (TLS application-data record), `quic` (QUIC 1-RTT short header with a PSK-masked session DCID), or `dtls` (DTLS 1.2 application-data record). `obfs.enabled` must match the client; `obfs.prefix` does not need to match the server, since the receiver's `Unwrap` accepts any prefix. Replaced by `look` when set; `obfs.enabled` cannot be combined with `look`. Listening on a non-loopback address without `obfs` or `look` logs a warning once.
 
 ### fec
 

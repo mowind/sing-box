@@ -412,7 +412,7 @@ func carriedConfig(cfg Config) Config {
 	cfg.Win = Window{}
 	cfg.CC, cfg.CCCompete = false, false
 	cfg.Obfs, cfg.ObfsMode, cfg.Look, cfg.LookName, cfg.LookTarget = false, ObfsModePlain, "", "", ""
-	cfg.Transport, cfg.Paths, cfg.Hop, cfg.Autotune = "", 1, 0, 0
+	cfg.Transport, cfg.Paths, cfg.Hop, cfg.ServerPortRange, cfg.Autotune = "", 1, 0, PortRange{}, 0
 	return cfg
 }
 

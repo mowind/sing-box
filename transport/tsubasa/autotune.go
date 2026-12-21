@@ -50,7 +50,14 @@ func (c *Client) tuneSpace() []tuneCfg {
 	}
 	modes := []ObfsMode{c.cfg.ObfsMode}
 	if c.cfg.Obfs {
-		modes = []ObfsMode{ObfsModePlain, ObfsModeTLS}
+		switch c.cfg.ObfsMode {
+		case ObfsModeQUIC, ObfsModeDTLS:
+			// The chosen look is part of the configuration, not a knob: do not
+			// sweep it back to the plain/TLS prefixes.
+			modes = []ObfsMode{c.cfg.ObfsMode}
+		default:
+			modes = []ObfsMode{ObfsModePlain, ObfsModeTLS}
+		}
 	}
 	var out []tuneCfg
 	for _, d := range deltas {

@@ -155,6 +155,7 @@ type Config struct {
 	ReorderHold      time.Duration
 	Paths            int
 	Hop              time.Duration // client: make a new session from fresh source ports about this often; streams survive
+	ServerPortRange  PortRange     // client: UDP handshake and reconnect ports; zero uses the server port
 	CC               bool
 	CCDelta          float64
 	CCCompete        bool
@@ -294,6 +295,9 @@ func (c Config) Validate() error {
 	if c.Idle < 0 || c.Failover < 0 || c.ReorderHold < 0 || c.Autotune < 0 || c.Hop < 0 {
 		return fmt.Errorf("tsubasa: durations must not be negative")
 	}
+	if err := c.ServerPortRange.Validate(); err != nil {
+		return err
+	}
 	if c.CCDelta < 0 {
 		return fmt.Errorf("tsubasa: cc delta must not be negative")
 	}
@@ -306,7 +310,7 @@ func (c Config) Validate() error {
 	if c.Paths > 1 && c.Transport != "" && c.Transport != "udp" {
 		return fmt.Errorf("tsubasa: several paths need the UDP transport, not %q", c.Transport)
 	}
-	if c.ObfsMode != ObfsModePlain && c.ObfsMode != ObfsModeTLS {
+	if c.ObfsMode != ObfsModePlain && c.ObfsMode != ObfsModeTLS && c.ObfsMode != ObfsModeQUIC && c.ObfsMode != ObfsModeDTLS {
 		return fmt.Errorf("tsubasa: invalid obfs prefix %q", c.ObfsMode.String())
 	}
 	switch c.Look {
@@ -435,7 +439,7 @@ func (c Config) newObfuscator() *Obfuscator {
 	if !c.Obfs {
 		return nil
 	}
-	return NewObfuscator(c.PSK, c.ObfsMode)
+	return NewObfuscator(c.PSK, c.obfsMode())
 }
 
 func (c Config) newLink(sess *Session, server bool) (*Link, error) {

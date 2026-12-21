@@ -143,3 +143,25 @@ func TestSweepConfigsAndAutotuneSpace(t *testing.T) {
 		t.Fatalf("expected config[4] with score 95, got %+v score %d", best, bestScore)
 	}
 }
+
+func TestAutotuneKeepsQUICAndDTLS(t *testing.T) {
+	for _, mode := range []ObfsMode{ObfsModeQUIC, ObfsModeDTLS} {
+		cli := &Client{
+			cfg: Config{
+				CC:       true,
+				FEC:      FECConfig{Enabled: true},
+				Obfs:     true,
+				ObfsMode: mode,
+			},
+		}
+		space := cli.tuneSpace()
+		if len(space) != 4 {
+			t.Fatalf("mode %s: expected 2*2*1=4 configs, got %d", mode, len(space))
+		}
+		for _, cfg := range space {
+			if cfg.obfsMode != mode {
+				t.Fatalf("mode %s: autotune would switch to %s", mode, cfg.obfsMode)
+			}
+		}
+	}
+}

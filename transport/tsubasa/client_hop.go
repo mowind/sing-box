@@ -390,28 +390,16 @@ func (c *Client) arrival(l, old *Link, sameServer bool) []byte {
 func (c *Client) handshake() error {
 	server := c.currentServer()
 	curFakeTCP := c.currentWireFakeTCP()
-	cfg := c.wireConfig(curFakeTCP)
-	target := server
-	var addr *net.UDPAddr
-	if server.IsIP() {
-		ua := server.UDPAddr()
-		da := c.dialAddr(ua)
-		target = M.SocksaddrFromNet(da)
-		addr = da
-	}
 	ctx := c.ctx
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	tun, l, err := dialHandshakeWith(ctx, c.dialer, target, cfg, c.obf)
+	tun, l, triedPort, err := c.dialDatagramHandshakeWith(ctx, server, curFakeTCP)
 	if err != nil {
-		if addr != nil {
-			if next := c.dialFailed(server.UDPAddr(), addr); next != 0 && c.logger != nil {
-				c.logger.Info("tsubasa: no answer on port ", addr.Port, ": the next handshake goes to port ", next)
-			}
-		}
 		return err
 	}
+	target := server
+	target.Port = triedPort
 	now := time.Now()
 	c.mu.Lock()
 	old, oldLink := c.tun, c.udpLink
@@ -438,8 +426,8 @@ func (c *Client) handshake() error {
 	}
 	c.mu.Lock()
 	c.udpMu.Lock()
-	if addr != nil {
-		c.began = uint16(addr.Port)
+	if server.IsIP() || c.cfg.ServerPortRange.IsSet() {
+		c.began = triedPort
 	}
 	c.sessionOf = server.String()
 	c.tun = tun

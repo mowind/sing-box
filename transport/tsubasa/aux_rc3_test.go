@@ -88,6 +88,8 @@ func TestFakeTCPWarningIsForFlowsThatOpenRandom(t *testing.T) {
 		{"faketcp", true, "none", "", "192.0.2.1:443", true},
 		{"auto", true, "", "", "192.0.2.1:443", true},
 		{"faketcp", true, "tls", "", "192.0.2.1:443", false},
+		{"faketcp", true, "quic", "", "192.0.2.1:443", true},
+		{"faketcp", true, "dtls", "", "192.0.2.1:443", true},
 		{"faketcp", true, "none", "quic", "192.0.2.1:443", false},
 		{"faketcp", false, "none", "", "192.0.2.1:443", false}, // the obfuscation's warning is the one
 		{"udp", true, "none", "", "192.0.2.1:443", false},

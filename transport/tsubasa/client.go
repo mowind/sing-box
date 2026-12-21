@@ -110,6 +110,7 @@ type Client struct {
 
 	mu               sync.Mutex
 	dial             map[string]*dialPlan
+	dialPick         func(int) int // tests: choose a port in a static range
 	suspended        bool
 	draining         bool
 	drainCancel      context.CancelFunc
@@ -1009,25 +1010,34 @@ func (c *Client) dialUDPHandsake(ctx context.Context) (wireConn, *Link, error) {
 }
 
 func (c *Client) dialDatagramHandshake(ctx context.Context, fakeTCP bool) (wireConn, *Link, error) {
-	srv := c.currentServer()
-	target := srv
-	var addr *net.UDPAddr
-	if srv.IsIP() {
-		addr = c.dialAddr(srv.UDPAddr())
-		target = M.SocksaddrFromNet(addr)
-	}
-	cfg := c.wireConfig(fakeTCP)
-	tun, l, err := dialHandshakeWith(ctx, c.dialer, target, cfg, c.obf)
+	tun, l, _, err := c.dialDatagramHandshakeWith(ctx, c.currentServer(), fakeTCP)
 	if err != nil {
-		if addr != nil {
-			if next := c.dialFailed(srv.UDPAddr(), addr); next != 0 && c.logger != nil {
-				c.logger.Info("tsubasa: no answer on port ", addr.Port, ": the next handshake goes to port ", next)
-			}
-		}
 		return nil, nil, err
 	}
 	c.udpHandshakeRTT.Store(int64(l.HandshakeRTT()))
 	return tun, l, nil
+}
+
+// dialDatagramHandshakeWith dials a datagram session to server over UDP or
+// FakeTCP, choosing the next port and rotating it on failure. It returns the
+// port tried.
+func (c *Client) dialDatagramHandshakeWith(ctx context.Context, server M.Socksaddr, fakeTCP bool) (wireConn, *Link, uint16, error) {
+	key := server.String()
+	target := server
+	useRange := !fakeTCP
+	if port := c.dialStart(key, useRange); port != 0 {
+		target.Port = port
+	}
+	triedPort := target.Port
+	cfg := c.wireConfig(fakeTCP)
+	tun, l, err := dialHandshakeWith(ctx, c.dialer, target, cfg, c.obf)
+	if err != nil {
+		if next := c.dialFailedKey(key, triedPort, useRange); next != 0 && c.logger != nil {
+			c.logger.Info("tsubasa: no answer on port ", triedPort, ": the next handshake goes to port ", next)
+		}
+		return nil, nil, triedPort, err
+	}
+	return tun, l, triedPort, nil
 }
 
 // currentTun returns the active UDP wire and its link.
@@ -1139,8 +1149,11 @@ func (c *Client) runDatagramSessionWith(conn0 wireConn, l *Link, fakeTCP bool) (
 	}
 
 	beganPort := uint16(0)
-	if srv.IsIP() {
-		beganPort = uint16(c.dialAddr(srv.UDPAddr()).Port)
+	if srv.IsIP() || c.cfg.ServerPortRange.IsSet() {
+		beganPort = srv.Port
+		if port := c.dialPortFor(srv.String(), !fakeTCP); port != 0 {
+			beganPort = port
+		}
 	}
 	c.mu.Lock()
 	c.udpMu.Lock()
@@ -1544,8 +1557,8 @@ func (c *Client) handleUDPDatagram(rxBuf *[]byte, raw []byte, now time.Time, tun
 		case EventPorts:
 			if l != nil && ev.Ports != nil {
 				c.exp.heard(l, ev.Ports)
-				if srv := c.currentServer(); srv.IsIP() {
-					c.learnPorts(srv.UDPAddr(), ev.Ports)
+				if srv := c.currentServer(); srv.IsValid() {
+					c.learnPortsKey(srv.String(), ev.Ports)
 				}
 			}
 		case EventShapeCfg:

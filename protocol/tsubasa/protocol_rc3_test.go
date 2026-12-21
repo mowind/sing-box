@@ -86,6 +86,24 @@ func TestBuildBaseConfigLookAndMaxRate(t *testing.T) {
 	require.Equal(t, "", cfg.Look)
 	require.Equal(t, int64(0), cfg.MaxRate)
 
+	for _, tc := range []struct {
+		prefix string
+		mode   tsubasa.ObfsMode
+	}{
+		{"quic", tsubasa.ObfsModeQUIC},
+		{"dtls", tsubasa.ObfsModeDTLS},
+	} {
+		cfg, _, _, err = buildBaseConfig("client", option.TsubasaEndpointOptions{
+			Obfs: &option.TsubasaObfsOptions{Enabled: true, Prefix: tc.prefix},
+		}, logger)
+		require.NoError(t, err, tc.prefix)
+		require.Equal(t, tc.mode, cfg.ObfsMode, tc.prefix)
+	}
+	_, _, _, err = buildBaseConfig("client", option.TsubasaEndpointOptions{
+		Obfs: &option.TsubasaObfsOptions{Enabled: true, Prefix: "bogus"},
+	}, logger)
+	require.EqualError(t, err, "tsubasa: invalid obfs prefix: bogus")
+
 	_, _, _, err = buildBaseConfig("client", option.TsubasaEndpointOptions{Look: "quic", Obfs: &option.TsubasaObfsOptions{Enabled: true}}, logger)
 	require.EqualError(t, err, "tsubasa-client: the QUIC look takes the obfuscation's place; set one of them")
 
@@ -217,6 +235,16 @@ func TestNewClientEndpointValidation(t *testing.T) {
 			name:    "negative hop",
 			apply:   func(o *option.TsubasaClientEndpointOptions) { o.Hop = badoption.Duration(-time.Second) },
 			wantErr: "tsubasa-client: hop must not be negative",
+		},
+		{
+			name:    "invalid server_port_range",
+			apply:   func(o *option.TsubasaClientEndpointOptions) { o.ServerPortRange = "200-100" },
+			wantErr: `tsubasa-client: server_port_range: port range "200-100": want FIRST-LAST, each from 1 to 65535`,
+		},
+		{
+			name:    "server_port_range not a range",
+			apply:   func(o *option.TsubasaClientEndpointOptions) { o.ServerPortRange = "off" },
+			wantErr: `tsubasa-client: server_port_range: port range "off": want FIRST-LAST, each from 1 to 65535`,
 		},
 		{
 			name: "via over tcp",
@@ -494,6 +522,7 @@ func TestOptionJSONTags(t *testing.T) {
 	check(option.TsubasaEndpointOptions{}, "Look", "look,omitempty")
 	check(option.TsubasaClientEndpointOptions{}, "LookName", "look_name,omitempty")
 	check(option.TsubasaClientEndpointOptions{}, "Hop", "hop,omitempty")
+	check(option.TsubasaClientEndpointOptions{}, "ServerPortRange", "server_port_range,omitempty")
 	check(option.TsubasaClientEndpointOptions{}, "Via", "via,omitempty")
 	check(option.TsubasaClientEndpointOptions{}, "ViaPSK", "via_psk,omitempty")
 	check(option.TsubasaServerEndpointOptions{}, "LookTarget", "look_target,omitempty")

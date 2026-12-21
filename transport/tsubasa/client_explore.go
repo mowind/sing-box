@@ -183,8 +183,8 @@ func (c *Client) explore(l *Link, mw *multiWire) {
 	began := c.began
 	c.mu.Unlock()
 	if moved := e.answering(stats, used, began); moved != 0 {
-		if srv := c.currentServer(); srv.IsIP() {
-			c.dialOn(srv.UDPAddr(), moved)
+		if srv := c.currentServer(); srv.IsValid() {
+			c.dialOnKey(srv.String(), moved)
 		}
 	}
 	e.markDead(stats, used, began)

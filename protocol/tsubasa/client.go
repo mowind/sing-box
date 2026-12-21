@@ -61,6 +61,13 @@ type ClientEndpoint struct {
 }
 
 func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.TsubasaClientEndpointOptions) (adapter.Endpoint, error) {
+	if options.Link != "" {
+		link, err := ParseLink(options.Link)
+		if err != nil {
+			return nil, E.Cause(err, "tsubasa-client: link")
+		}
+		applyTsubasaLink(&options, link)
+	}
 	psk, err := resolvePSK(options.Password, options.PSK)
 	if err != nil {
 		return nil, E.Cause(err, "tsubasa-client")
@@ -108,21 +115,13 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 		return nil, err
 	}
 	transportMode := options.Transport
-	switch transportMode {
-	case "", "udp", "tcp", "auto", "faketcp", "faketcp-auto":
-		if transportMode == "" {
-			transportMode = "udp"
-		}
-	default:
-		return nil, E.New("tsubasa-client: unknown transport: ", transportMode)
+	if transportMode == "" {
+		transportMode = "udp"
 	}
 
 	viaPSK, err := resolveViaPSK(options.Via, options.ViaPSK)
 	if err != nil {
 		return nil, E.Cause(err, "tsubasa-client")
-	}
-	if viaPSK != nil && transportMode == "tcp" {
-		return nil, E.New("tsubasa-client: via is a chain of relays, which carries datagrams: not over transport=tcp")
 	}
 	if options.MTU == 0 {
 		options.MTU = defaultClientMTU(viaPSK != nil, options.WireMTU)
@@ -131,6 +130,9 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 	if err != nil {
 		return nil, err
 	}
+	if err = validateClientTransport(transportMode, cfg.Look, viaPSK != nil); err != nil {
+		return nil, E.Cause(err, "tsubasa-client")
+	}
 	if cfg.Look != "" {
 		if options.TLS != nil && options.TLS.Enabled {
 			return nil, E.New("tsubasa-client: tls wraps the stream in a TLS of its own; with a look, the name to ask for goes in look_name alone")
@@ -138,8 +140,8 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 		if options.LookName == "" {
 			return nil, fmt.Errorf("look = %q needs look_name, the server name to ask for", cfg.Look)
 		}
-		if err = validateLookTransport(cfg.Look, transportMode); err != nil {
-			return nil, err
+		if err = ValidateSNI(options.LookName); err != nil {
+			return nil, E.Cause(err, "tsubasa-client: look_name")
 		}
 	} else if options.LookName != "" {
 		return nil, E.New("tsubasa-client: a look's name or target without the look")
@@ -147,12 +149,20 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 	if options.Hop < 0 {
 		return nil, E.New("tsubasa-client: hop must not be negative")
 	}
+	var serverPortRange tsubasa.PortRange
+	if options.ServerPortRange != "" {
+		serverPortRange, err = tsubasa.ParsePortRange(options.ServerPortRange)
+		if err != nil {
+			return nil, E.Cause(err, "tsubasa-client: server_port_range")
+		}
+	}
 	cfg.PSK = psk
 	cfg.Paths = options.Paths
 	cfg.Failover = time.Duration(options.Failover)
 	cfg.Autotune = time.Duration(options.Autotune)
 	cfg.LookName = options.LookName
 	cfg.Hop = time.Duration(options.Hop)
+	cfg.ServerPortRange = serverPortRange
 	cfg.Transport = clientConfigTransport(transportMode)
 	remoteIsDomain := options.ServerIsDomain() || slices.ContainsFunc(servers, func(s M.Socksaddr) bool { return s.IsDomain() })
 	obfsPrefix := ""

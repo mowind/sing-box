@@ -207,6 +207,33 @@ func validateLookTransport(look, transport string) error {
 	return fmt.Errorf("look = %q is not the look of transport = %q, which is %q", look, transport, want)
 }
 
+// validateClientTransport checks the transport, look, and relay combination
+// shared by link parsing, endpoint creation, and generated configurations.
+// hasVia is true when the client has a relay chain (via or via_psk).
+func validateClientTransport(transport, look string, hasVia bool) error {
+	switch transport {
+	case "", "udp":
+		transport = "udp"
+	case "tcp", "auto", "faketcp", "faketcp-auto":
+	default:
+		return fmt.Errorf("bad transport %q", transport)
+	}
+	if hasVia && transport == "tcp" {
+		return fmt.Errorf("via is a chain of relays, which carries datagrams: not over transport=tcp")
+	}
+	look = normalizeLook(look)
+	if look == "" {
+		return nil
+	}
+	return validateLookTransport(look, transport)
+}
+
+// ValidateClientTransport checks the transport, look, and relay combination
+// for a client endpoint. via is non-empty when a relay chain is configured.
+func ValidateClientTransport(transport, look, via string) error {
+	return validateClientTransport(transport, look, via != "")
+}
+
 func clientConfigTransport(transportMode string) string {
 	switch transportMode {
 	case "faketcp":

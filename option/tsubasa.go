@@ -8,7 +8,7 @@ import (
 
 type TsubasaObfsOptions struct {
 	Enabled bool   `json:"enabled,omitempty"`
-	Prefix  string `json:"prefix,omitempty" enum:"none,tls"`
+	Prefix  string `json:"prefix,omitempty" enum:"none,tls,quic,dtls"`
 }
 
 type TsubasaFECOptions struct {
@@ -64,25 +64,27 @@ type TsubasaClientEndpointOptions struct {
 	DialerOptions
 	ServerOptions
 	Servers []ServerOptions `json:"servers,omitempty"`
+	Link    string          `json:"link,omitempty"`
 	TsubasaEndpointOptions
 	Password  string `json:"password,omitempty"`
 	PSK       string `json:"psk,omitempty"`
 	Transport string `json:"transport,omitempty" enum:"udp,tcp,auto,faketcp,faketcp-auto"`
 	OutboundTLSOptionsContainer
-	Address        badoption.Listable[netip.Prefix] `json:"address,omitempty"`
-	Paths          int                              `json:"paths,omitempty"`
-	Calibrate      *bool                            `json:"calibrate,omitempty"`
-	DiscoverMTU    *bool                            `json:"discover_mtu,omitempty"`
-	Keepalive      badoption.Duration               `json:"keepalive,omitempty"`
-	Failover       badoption.Duration               `json:"failover,omitempty"`
-	UDPTimeout     badoption.Duration               `json:"udp_timeout,omitempty"`
-	OnDemand       bool                             `json:"on_demand,omitempty"`
-	ReportInterval badoption.Duration               `json:"report_interval,omitempty"`
-	Autotune       badoption.Duration               `json:"autotune,omitempty"`
-	LookName       string                           `json:"look_name,omitempty"`
-	Hop            badoption.Duration               `json:"hop,omitempty"`
-	Via            string                           `json:"via,omitempty"`
-	ViaPSK         string                           `json:"via_psk,omitempty"`
+	Address         badoption.Listable[netip.Prefix] `json:"address,omitempty"`
+	Paths           int                              `json:"paths,omitempty"`
+	Calibrate       *bool                            `json:"calibrate,omitempty"`
+	DiscoverMTU     *bool                            `json:"discover_mtu,omitempty"`
+	Keepalive       badoption.Duration               `json:"keepalive,omitempty"`
+	Failover        badoption.Duration               `json:"failover,omitempty"`
+	UDPTimeout      badoption.Duration               `json:"udp_timeout,omitempty"`
+	OnDemand        bool                             `json:"on_demand,omitempty"`
+	ReportInterval  badoption.Duration               `json:"report_interval,omitempty"`
+	Autotune        badoption.Duration               `json:"autotune,omitempty"`
+	LookName        string                           `json:"look_name,omitempty"`
+	Hop             badoption.Duration               `json:"hop,omitempty"`
+	ServerPortRange string                           `json:"server_port_range,omitempty"`
+	Via             string                           `json:"via,omitempty"`
+	ViaPSK          string                           `json:"via_psk,omitempty"`
 }
 
 type TsubasaServerUser struct {
