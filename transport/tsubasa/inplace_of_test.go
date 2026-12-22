@@ -77,9 +77,8 @@ func TestSessionInPlaceOfGetsCarriedAddresses(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	was := session(old.ID())
-	if was == nil || was.kaAnswered.Load() == 0 {
-		t.Fatal("the old session is gone already, or had no keepalive answered")
+	if session(old.ID()) == nil {
+		t.Fatal("the old session is gone already")
 	}
 	late, err := net.DialUDP("udp", nil, srvConn.LocalAddr().(*net.UDPAddr))
 	if err != nil {

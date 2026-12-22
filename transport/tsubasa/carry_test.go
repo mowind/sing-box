@@ -309,7 +309,6 @@ func TestCarriedConfig(t *testing.T) {
 		Idle:             time.Minute,
 		Measure:          true,
 		FEC:              FECConfig{Enabled: true, MaxGen: 8, FlushInterval: 10 * time.Millisecond},
-		Failover:         time.Second,
 		Obfs:             true,
 		ObfsMode:         ObfsModeTLS,
 		Look:             "quic",
@@ -323,7 +322,6 @@ func TestCarriedConfig(t *testing.T) {
 		Hop:              time.Second,
 		CC:               true,
 		CCDelta:          0.1,
-		CCCompete:        true,
 		Autotune:         time.Second,
 		DisablePQ:        true,
 		Streams:          true,
@@ -335,7 +333,6 @@ func TestCarriedConfig(t *testing.T) {
 		StreamSendBuffer: 789,
 		Logger:           log,
 		noPQ:             true,
-		oldStreams:       true,
 		judgeOn:          2,
 		wayOutOf:         wayOut,
 		carry:            port,
@@ -347,7 +344,6 @@ func TestCarriedConfig(t *testing.T) {
 	require.Equal(t, FECConfig{}, got.FEC)
 	require.Equal(t, Window{}, got.Win)
 	require.False(t, got.CC)
-	require.False(t, got.CCCompete)
 	require.False(t, got.Obfs)
 	require.Equal(t, ObfsModePlain, got.ObfsMode)
 	require.Empty(t, got.Look)
@@ -364,7 +360,6 @@ func TestCarriedConfig(t *testing.T) {
 	require.Equal(t, PolicySplit, got.Policy)
 	require.Equal(t, time.Minute, got.Idle)
 	require.True(t, got.Measure)
-	require.Equal(t, time.Second, got.Failover)
 	require.True(t, got.Reorder)
 	require.Equal(t, 4, got.ReorderDepth)
 	require.Equal(t, time.Millisecond, got.ReorderHold)
@@ -379,7 +374,6 @@ func TestCarriedConfig(t *testing.T) {
 	require.Equal(t, 789, got.StreamSendBuffer)
 	require.Equal(t, log, got.Logger)
 	require.True(t, got.noPQ)
-	require.True(t, got.oldStreams)
 	require.Equal(t, 2, got.judgeOn)
 	require.NotNil(t, got.wayOutOf)
 	require.Equal(t, port, got.carry)
@@ -592,7 +586,6 @@ func TestNewCarrierConfig(t *testing.T) {
 		Obfs:      true,
 		ObfsMode:  ObfsModeTLS,
 		CC:        true,
-		CCCompete: true,
 		Paths:     2,
 		Hop:       time.Second,
 		Autotune:  time.Second,

@@ -124,18 +124,27 @@ type Peer struct {
 	PSK        []byte
 	AllowedIPs []netip.Prefix
 	Refuse     string
+	// StreamsOnly says, as it must be said, that the client has no inner
+	// address: its inner packets are refused, and it is served streams alone
+	// (Config.Streams).
+	StreamsOnly bool
 }
 
 type Config struct {
-	PSK      []byte
-	Peers    []Peer
-	Win      Window
-	MaxWire  int
-	Policy   Policy
-	Idle     time.Duration
-	Measure  bool
-	FEC      FECConfig
-	Failover time.Duration
+	PSK     []byte
+	Peers   []Peer
+	Win     Window
+	MaxWire int
+	Policy  Policy
+	Idle    time.Duration
+	Measure bool
+	FEC     FECConfig
+	// Report is how often a client emits a scorecard (0 = off).
+	Report time.Duration
+	// OnReport is the sink for rendered scorecards (default: Logger).
+	OnReport func(string)
+	// Inner is the inner networks a client holds: its adapter's addresses.
+	Inner []netip.Prefix
 	// ClientToClient lets packets from one client be delivered to another
 	// client's inner address instead of being written to the device.
 	ClientToClient bool
@@ -158,7 +167,6 @@ type Config struct {
 	ServerPortRange  PortRange     // client: UDP handshake and reconnect ports; zero uses the server port
 	CC               bool
 	CCDelta          float64
-	CCCompete        bool
 	Autotune         time.Duration
 	DisablePQ        bool
 	Streams          bool
@@ -170,10 +178,12 @@ type Config struct {
 	StreamSendBuffer int
 	Logger           logger.ContextLogger
 
-	// noPQ, oldStreams and judgeOn exist for tests of the upstream relay.
-	noPQ       bool
-	oldStreams bool
-	judgeOn    int
+	// noPQ and judgeOn exist for tests of the upstream relay.
+	noPQ    bool
+	judgeOn int
+	// relays says this end is a chain's relay: it says how the hops beyond
+	// it are doing (crypto.CapHops).
+	relays bool
 	// wayOutOf says the local address a socket to a server would have; tests
 	// and carried sessions replace it.
 	wayOutOf func(server *net.UDPAddr) (net.IP, error)
@@ -266,13 +276,6 @@ func (c Config) idle() time.Duration {
 	return c.Idle
 }
 
-func (c Config) failover() time.Duration {
-	if c.Failover <= 0 {
-		return 5 * time.Second
-	}
-	return c.Failover
-}
-
 func (c Config) paths() int {
 	if c.Paths < 1 || (c.Transport != "" && c.Transport != "udp") || c.carry != nil {
 		return 1
@@ -292,7 +295,7 @@ func (c Config) Validate() error {
 	default:
 		return fmt.Errorf("tsubasa: invalid transport %q", c.Transport)
 	}
-	if c.Idle < 0 || c.Failover < 0 || c.ReorderHold < 0 || c.Autotune < 0 || c.Hop < 0 {
+	if c.Idle < 0 || c.Report < 0 || c.ReorderHold < 0 || c.Autotune < 0 || c.Hop < 0 {
 		return fmt.Errorf("tsubasa: durations must not be negative")
 	}
 	if err := c.ServerPortRange.Validate(); err != nil {
@@ -301,8 +304,8 @@ func (c Config) Validate() error {
 	if c.CCDelta < 0 {
 		return fmt.Errorf("tsubasa: cc delta must not be negative")
 	}
-	if c.ReorderDepth < 0 {
-		return fmt.Errorf("tsubasa: reorder depth must not be negative")
+	if c.ReorderDepth < 0 || c.ReorderDepth > 1<<16 {
+		return fmt.Errorf("tsubasa: reorder depth %d out of range 0..65536", c.ReorderDepth)
 	}
 	if c.Paths < 0 || c.Paths > MaxPaths {
 		return fmt.Errorf("tsubasa: paths %d out of range 1..%d", c.Paths, MaxPaths)
@@ -328,9 +331,6 @@ func (c Config) Validate() error {
 		}
 	default:
 		return fmt.Errorf("tsubasa: invalid look %q", c.Look)
-	}
-	if c.CCCompete && !c.CC {
-		return fmt.Errorf("tsubasa: competitive CC requires CC enabled")
 	}
 	if c.MaxRate < 0 {
 		return fmt.Errorf("tsubasa: max_rate must not be negative")
@@ -388,6 +388,12 @@ func (c Config) validatePeers() error {
 		if len(p.PSK) != PSKSize {
 			return fmt.Errorf("tsubasa: user %q: PSK must be %d bytes, got %d", p.Name, PSKSize, len(p.PSK))
 		}
+		if p.StreamsOnly && len(p.AllowedIPs) > 0 {
+			return fmt.Errorf("tsubasa: peer %q is served streams only and holds inner addresses", p.Name)
+		}
+		if p.StreamsOnly && !c.Streams {
+			return fmt.Errorf("tsubasa: peer %q is served streams only, and the server takes no streams: it could do nothing", p.Name)
+		}
 		for _, pfx := range p.AllowedIPs {
 			if !pfx.IsValid() || pfx != pfx.Masked() {
 				return fmt.Errorf("tsubasa: user %q: %v is not a valid prefix", p.Name, pfx)
@@ -426,9 +432,6 @@ func (c Config) announced(caps Caps) Caps {
 	if c.noPQ {
 		caps &^= CapPQ
 	}
-	if c.oldStreams {
-		caps = caps&^(CapStream|CapDatagram) | CapOldStream
-	}
 	if c.bare && !c.noBare {
 		caps |= CapCarry
 	}
@@ -458,14 +461,8 @@ func (c Config) newLink(sess *Session, server bool) (*Link, error) {
 	if n := cfg.wireOverhead(server); n > 0 {
 		l.EnableObfs(n)
 	}
-	if cfg.CCCompete {
-		l.SetCompetitive(true)
-	}
 	if cfg.CC || cfg.Measure {
-		l.EnableAcks()
-	}
-	if cfg.CC {
-		l.EnableCC(cfg.CCDelta, cfg.CCCompete)
+		l.WantReports(cfg.ackEvery())
 	}
 	return l, nil
 }

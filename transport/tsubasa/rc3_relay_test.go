@@ -471,71 +471,6 @@ func TestStreamsNeedTheServersConsent(t *testing.T) {
 	}
 }
 
-// An end of 1.0.0-rc.2 and one of this build: the session comes up and carries
-// packets, no stream is opened, and this build's end says which release its
-// peer is.
-func TestStreamsAreNotOpenedWithAnEndOfTheOldOnes(t *testing.T) {
-	for _, oldServer := range []bool{false, true} {
-		name := "old client"
-		if oldServer {
-			name = "old server"
-		}
-		t.Run(name, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			serverSaid, clientSaid := newRC3Lines(), newRC3Lines()
-			p := rc3NewPair(ctx, t, 0, func(srvCfg, cliCfg *Config, h *rc3RelayHandler) {
-				srvCfg.Streams = true
-				srvCfg.oldStreams = oldServer
-				srvCfg.Logger = serverSaid
-				cliCfg.oldStreams = !oldServer
-				cliCfg.Logger = clientSaid
-				h.inbound = make(chan []byte, 4)
-			})
-			if p.cli.StreamsAvailable() || p.cli.DatagramsAvailable() {
-				t.Errorf("old server %v: streams are offered", oldServer)
-			}
-			_, err := p.cli.OpenStream("echo.test:7")
-			_, errUDP := p.cli.OpenUDP("echo.test:7")
-			if oldServer {
-				if !errors.Is(err, ErrNoStreams) || !errors.Is(errUDP, ErrNoStreams) {
-					t.Errorf("a stream to a server of the old ones: %v, %v", err, errUDP)
-				}
-				// The client of this build warns about an old server, and its error says which release it is.
-				for wait := time.Now().Add(2 * time.Second); !clientSaid.said("1.0.0-rc.2") && time.Now().Before(wait); {
-					time.Sleep(20 * time.Millisecond)
-				}
-				if !clientSaid.said("1.0.0-rc.2") || serverSaid.said("1.0.0-rc.2") {
-					t.Errorf("who said that the server is of the old ones: client %v, server %v", clientSaid.said("1.0.0-rc.2"), serverSaid.said("1.0.0-rc.2"))
-				}
-				if err != nil && !strings.Contains(err.Error(), "1.0.0-rc.2") {
-					t.Errorf("the error for a server of the old ones does not say which release it is: %v", err)
-				}
-			} else {
-				if !errors.Is(err, ErrNoStreams) || !errors.Is(errUDP, ErrNoStreams) {
-					t.Errorf("a stream from a client of the old ones: %v, %v", err, errUDP)
-				}
-				if !serverSaid.said("1.0.0-rc.2") || clientSaid.said("1.0.0-rc.2") {
-					t.Errorf("who said that the client is of the old ones: client %v, server %v", clientSaid.said("1.0.0-rc.2"), serverSaid.said("1.0.0-rc.2"))
-				}
-			}
-			// Packets go on as before: an IPv4/UDP packet goes through the tunnel to the handler.
-			pkt := makeTestIPv4UDPPacket("10.0.0.1", "10.0.0.2", []byte("as a packet"))
-			if err := p.cli.WritePacketBuffers([]*buf.Buffer{makeInboundBuffer(pkt, 0)}); err != nil {
-				t.Errorf("old server %v: sending a packet: %v", oldServer, err)
-			}
-			select {
-			case got := <-p.handler.inbound:
-				if !bytes.Equal(got, pkt) {
-					t.Errorf("old server %v: the packet arrived changed", oldServer)
-				}
-			case <-time.After(5 * time.Second):
-				t.Errorf("old server %v: the packet never arrived", oldServer)
-			}
-		})
-	}
-}
-
 // A target the server cannot reach resets the stream.
 func TestStreamToAnUnreachableTargetIsReset(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1053,7 +988,6 @@ func TestClientRecoversWhenItsServerRestarts(t *testing.T) {
 	lg := newRC3Lines()
 	psk := DerivePSKCached("server restart test pre-shared key, long enough")
 	cfg := rc3LookBaseConfig(psk, "")
-	cfg.Failover = time.Second
 	srvConn := udpListen(t)
 	t.Cleanup(func() { _ = srvConn.Close() })
 	startSrv := func(conn net.PacketConn, h *rc3LookEchoHandler) (context.CancelFunc, chan struct{}, *Server) {

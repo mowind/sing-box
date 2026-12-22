@@ -158,7 +158,6 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 	}
 	cfg.PSK = psk
 	cfg.Paths = options.Paths
-	cfg.Failover = time.Duration(options.Failover)
 	cfg.Autotune = time.Duration(options.Autotune)
 	cfg.LookName = options.LookName
 	cfg.Hop = time.Duration(options.Hop)

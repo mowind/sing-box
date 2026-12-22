@@ -49,6 +49,19 @@ func pairLinks(t *testing.T) (cli, srv *Link) {
 	return cli, srv
 }
 
+// withoutAnswer drops the EventAnswer that a fresh declaration or a
+// keepalive asking for a report appends, for tests that assert only what
+// the peer said.
+func withoutAnswer(evs []Event) []Event {
+	out := make([]Event, 0, len(evs))
+	for _, ev := range evs {
+		if ev.Type != EventAnswer {
+			out = append(out, ev)
+		}
+	}
+	return out
+}
+
 func TestLinkPortsAskAndAnswer(t *testing.T) {
 	cli, srv := pairLinks(t)
 	ask := cli.EncodePortsAsk(3)
@@ -56,31 +69,42 @@ func TestLinkPortsAskAndAnswer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(evs) != 1 || evs[0].Type != EventPortsAsk || evs[0].Carry != 3 || evs[0].InPlaceOf != nil {
+	evs = withoutAnswer(evs)
+	if len(evs) != 1 || evs[0].Type != EventCarry || evs[0].Carry != 3 {
 		t.Fatalf("ports ask: %+v", evs)
 	}
 	if !newest || path != 0 {
 		t.Fatalf("ports ask arrived on path %d newest %v", path, newest)
 	}
-	ans := srv.EncodePortsOn(path, []uint16{443, 8443})
+	if !srv.SayPorts([]uint16{443, 8443}) {
+		t.Fatal("SayPorts reported no change")
+	}
+	ans := srv.TellOn(path)
 	evs, _, _, err = cli.DecodeOn(ans)
 	if err != nil {
 		t.Fatal(err)
 	}
+	evs = withoutAnswer(evs)
 	if len(evs) != 1 || evs[0].Type != EventPorts || len(evs[0].Ports) != 2 || evs[0].Ports[0] != 443 || evs[0].Ports[1] != 8443 {
 		t.Fatalf("ports answer: %+v", evs)
 	}
 	// carry travels as one byte, clamped on both ends.
 	evs, _, _, err = srv.DecodeOn(cli.EncodePortsAsk(300))
+	evs = withoutAnswer(evs)
 	if err != nil || len(evs) != 1 || evs[0].Carry != 255 {
 		t.Fatalf("carry clamp high: %+v %v", evs, err)
 	}
 	evs, _, _, err = srv.DecodeOn(cli.EncodePortsAsk(-4))
+	evs = withoutAnswer(evs)
 	if err != nil || len(evs) != 1 || evs[0].Carry != 0 {
 		t.Fatalf("carry clamp low: %+v %v", evs, err)
 	}
 	// an answer on another path arrives with that path.
-	evs, path, _, err = cli.DecodeOn(srv.EncodePortsOn(1, []uint16{53}))
+	if !srv.SayPorts([]uint16{53}) {
+		t.Fatal("SayPorts reported no change")
+	}
+	evs, path, _, err = cli.DecodeOn(srv.TellOn(1))
+	evs = withoutAnswer(evs)
 	if err != nil || len(evs) != 1 || evs[0].Type != EventPorts || len(evs[0].Ports) != 1 || evs[0].Ports[0] != 53 || path != 1 {
 		t.Fatalf("ports answer on path 1: %+v path %d err %v", evs, path, err)
 	}
@@ -94,7 +118,7 @@ func TestLinkKeepaliveInPlaceAndMovedTo(t *testing.T) {
 	}
 	// A plain keepalive names no session.
 	evs, _, _, err := newSrv.DecodeOn(newCli.Keepalive())
-	if err != nil || len(evs) != 1 || evs[0].Type != EventKeepalive || evs[0].InPlaceOf != nil || evs[0].Token != 0 {
+	if err != nil || len(evs) != 2 || evs[0].Type != EventKeepalive || evs[0].InPlaceOf != nil || evs[0].Token != 0 || evs[1].Type != EventAnswer || evs[1].Path != 0 {
 		t.Fatalf("plain keepalive: %+v %v", evs, err)
 	}
 	// A keepalive in place of another session carries a datagram of the old
@@ -104,10 +128,10 @@ func TestLinkKeepaliveInPlaceAndMovedTo(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(evs) != 1 || evs[0].Type != EventKeepalive || len(evs[0].InPlaceOf) == 0 {
+	if len(evs) != 3 || evs[0].Type != EventKeepalive || len(evs[0].InPlaceOf) != 0 || evs[1].Type != EventPlace || len(evs[1].InPlaceOf) == 0 || evs[2].Type != EventAnswer || evs[2].Path != 0 {
 		t.Fatalf("keepalive in place: %+v", evs)
 	}
-	inner := evs[0].InPlaceOf
+	inner := evs[1].InPlaceOf
 	if !oldSrv.MovedTo(inner, newCli.ID()) {
 		t.Fatal("the old end does not see that the datagram names the new session")
 	}
@@ -131,15 +155,18 @@ func TestLinkDecodeOnNewest(t *testing.T) {
 	first := cli.KeepaliveOn(0)
 	second := cli.KeepaliveOn(0)
 	evs, path, newest, err := srv.DecodeOn(second)
+	evs = withoutAnswer(evs)
 	if err != nil || len(evs) != 1 || path != 0 || !newest {
 		t.Fatalf("second datagram: evs %+v path %d newest %v err %v", evs, path, newest, err)
 	}
 	evs, path, newest, err = srv.DecodeOn(first)
+	evs = withoutAnswer(evs)
 	if err != nil || len(evs) != 1 || path != 0 || newest {
 		t.Fatalf("first datagram after second: evs %+v path %d newest %v err %v", evs, path, newest, err)
 	}
 	// On a path nothing has arrived on, the first datagram is the newest.
 	evs, path, newest, err = srv.DecodeOn(cli.KeepaliveOn(1))
+	evs = withoutAnswer(evs)
 	if err != nil || len(evs) != 1 || path != 1 || !newest {
 		t.Fatalf("first datagram on path 1: evs %+v path %d newest %v err %v", evs, path, newest, err)
 	}
@@ -154,6 +181,7 @@ func TestLinkFecKeepRestWide(t *testing.T) {
 	// FECCFG at session start says what answer NACKs, whether rest ends and
 	// leaves the peer's repairs, unless fewer than least.
 	evs, _, _, err := cli.DecodeOn(srv.EncodeFecKeep(5, true))
+	evs = withoutAnswer(evs)
 	if err != nil || len(evs) != 0 {
 		t.Fatalf("FecKeep event: %+v %v", evs, err)
 	}
@@ -161,11 +189,13 @@ func TestLinkFecKeepRestWide(t *testing.T) {
 		t.Fatalf("redundancy after FecKeep(5): %d", got)
 	}
 	evs, _, _, err = cli.DecodeOn(srv.EncodeFecKeep(2, true))
+	evs = withoutAnswer(evs)
 	if err != nil || len(evs) != 0 || cli.Redundancy() != 5 {
 		t.Fatalf("a smaller least lowered redundancy: %d evs %+v err %v", cli.Redundancy(), evs, err)
 	}
 	// A later FECCFG with the rest flag emits the event and marks rest.
 	evs, _, _, err = cli.DecodeOn(srv.EncodeFecRest(2))
+	evs = withoutAnswer(evs)
 	if err != nil || len(evs) != 1 || evs[0].Type != EventFecCfg || evs[0].Redundancy != 2 {
 		t.Fatalf("FecRest: %+v %v", evs, err)
 	}
@@ -173,6 +203,7 @@ func TestLinkFecKeepRestWide(t *testing.T) {
 		t.Fatal("not resting after FECCFG rest")
 	}
 	evs, _, _, err = cli.DecodeOn(srv.EncodeFecWide(1, 50000))
+	evs = withoutAnswer(evs)
 	if err != nil || len(evs) != 1 || evs[0].Type != EventFecCfg || evs[0].Redundancy != 1 {
 		t.Fatalf("FecWide: %+v %v", evs, err)
 	}
@@ -405,8 +436,8 @@ func (lp *lossyPaths) run(c, s *Link, d time.Duration) {
 		}
 		lp.carry(s, c.PathProbes(), true)
 		lp.carry(c, s.PathProbes(), false)
-		lp.carry(c, s.EncodeAcks(), false)
-		lp.carry(s, c.EncodeAcks(), true)
+		lp.carry(c, s.Tell(), false)
+		lp.carry(s, c.Tell(), true)
 		time.Sleep(2 * time.Millisecond)
 	}
 }
@@ -461,7 +492,7 @@ func TestTrafficMovesToThePathsThatLoseLeast(t *testing.T) {
 func TestTheFirstPathIsNotTakenForDeadWhenASecondOpens(t *testing.T) {
 	c, s := pairLinks(t)
 	lp := &lossyPaths{t: t, rng: rand.New(rand.NewSource(5)), echo: true}
-	lp.run(c, s, deadAfter+200*time.Millisecond)
+	lp.run(c, s, time.Second+200*time.Millisecond)
 	if c.Multipath() || s.Multipath() {
 		t.Fatal("a session with one path has several")
 	}
@@ -489,24 +520,6 @@ func TestTheFirstPathIsNotTakenForDeadWhenASecondOpens(t *testing.T) {
 }
 
 func TestAPathWhoseReportsAreLostIsNotTakenForDead(t *testing.T) {
-	for _, tc := range []struct {
-		lossIn float64
-		known  bool
-		want   time.Duration
-	}{
-		{0, false, time.Second},
-		{0, true, time.Second},
-		{0.02, true, time.Second},
-		{0.10, true, 1500 * time.Millisecond},
-		{0.25, true, 2500 * time.Millisecond},
-		{0.50, true, 5 * time.Second},
-		{0.95, true, 12250 * time.Millisecond},
-	} {
-		if got := quietFor(tc.lossIn, tc.known); got != tc.want {
-			t.Errorf("with %.0f%% lost on the way back (known %v) a path is dead after %v without a report, want %v", 100*tc.lossIn, tc.known, got, tc.want)
-		}
-	}
-
 	for _, back := range []float64{0.5, 0} {
 		c, s := pairLinks(t)
 		c.OpenPaths(2)
@@ -522,7 +535,7 @@ func TestAPathWhoseReportsAreLostIsNotTakenForDead(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			for _, w := range append(s.PathProbes(), s.EncodeAcks()...) {
+			for _, w := range append(s.PathProbes(), s.Tell()...) {
 				if !heard || rng.Float64() < back {
 					continue
 				}
@@ -530,7 +543,7 @@ func TestAPathWhoseReportsAreLostIsNotTakenForDead(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			for _, w := range c.EncodeAcks() {
+			for _, w := range c.Tell() {
 				if _, err := s.Decode(w); err != nil {
 					t.Fatal(err)
 				}
@@ -545,13 +558,56 @@ func TestAPathWhoseReportsAreLostIsNotTakenForDead(t *testing.T) {
 				t.Fatalf("with %.0f%% lost on the way back, before the silence: %+v", 100*back, st)
 			}
 		}
-		for end := time.Now().Add(2 * time.Second); time.Now().Before(end); {
+		// Liveness is now counted in unanswered questions, not in silence:
+		// with half the reports lost on the way back, chance explains a few
+		// unanswered questions, and only enough of them make a path dead.
+		if back == 0 {
+			// Nothing is lost by chance, so one unanswered question is enough.
+			for end := time.Now().Add(1500 * time.Millisecond); ; {
+				dead := true
+				for _, st := range c.Paths() {
+					dead = dead && st.Dead
+				}
+				if dead {
+					break
+				}
+				if time.Now().After(end) {
+					t.Fatalf("with no loss by chance, the paths were not taken for dead after their questions went unanswered: %+v", c.Paths())
+				}
+				round(false)
+			}
+			continue
+		}
+		for end := time.Now().Add(1500 * time.Millisecond); ; {
+			asked := true
+			for _, st := range c.Paths() {
+				if st.Dead {
+					t.Fatalf("with %.0f%% lost on the way back, path %d dead after only %d unanswered questions: %+v", 100*back, st.ID, st.Asked, st)
+				}
+				if st.Asked < 5 {
+					asked = false
+				}
+			}
+			if asked {
+				break
+			}
+			if time.Now().After(end) {
+				t.Fatalf("with %.0f%% lost on the way back, the paths were not asked enough: %+v", 100*back, c.Paths())
+			}
 			round(false)
 		}
-		for _, st := range c.Paths() {
-			if st.Dead != (back == 0) {
-				t.Errorf("with %.0f%% lost on the way back and nothing heard for 2 s, path %d dead: %v", 100*back, st.ID, st.Dead)
+		for end := time.Now().Add(2 * time.Second); ; {
+			dead := true
+			for _, st := range c.Paths() {
+				dead = dead && st.Dead
 			}
+			if dead {
+				break
+			}
+			if time.Now().After(end) {
+				t.Fatalf("with %.0f%% lost on the way back, the paths were not taken for dead after enough questions: %+v", 100*back, c.Paths())
+			}
+			round(false)
 		}
 	}
 }
@@ -607,7 +663,7 @@ func TestAPathIsNotDeadForAReportLostBeforeAPause(t *testing.T) {
 		t.Fatal(err)
 	}
 	lp.carry(s, wires, true)
-	_ = s.EncodeAcks()
+	_ = s.Tell()
 	time.Sleep(busyFor + 300*time.Millisecond)
 	for i := 0; i < 60; i++ {
 		wires, err := c.Encode([]byte("application datagram"))
@@ -621,13 +677,14 @@ func TestAPathIsNotDeadForAReportLostBeforeAPause(t *testing.T) {
 			t.Errorf("path %d is dead a moment into the traffic, for a report lost before the pause", st.ID)
 		}
 	}
-	end := time.Now().Add(deadAfter + 300*time.Millisecond)
+	end := time.Now().Add(time.Second + 300*time.Millisecond)
 	for time.Now().Before(end) {
 		wires, err := c.Encode([]byte("application datagram"))
 		if err != nil {
 			t.Fatal(err)
 		}
 		lp.carry(s, wires, true)
+		lp.carry(s, c.PathProbes(), true)
 		time.Sleep(5 * time.Millisecond)
 	}
 	for _, st := range c.Paths() {

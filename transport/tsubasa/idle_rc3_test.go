@@ -9,31 +9,27 @@ import (
 	"github.com/sagernet/sing/common/logger"
 )
 
-// idleSessionState says the session a client is on and whether a keepalive
-// of that session has been answered.
-func idleSessionState(cli *Client) (uint32, bool) {
-	cli.mu.Lock()
-	heard := cli.kaReply
-	cli.mu.Unlock()
+// idleSessionID says which session an idle client is on, or 0 if it has none.
+func idleSessionID(cli *Client) uint32 {
 	cli.udpMu.Lock()
 	l := cli.udpLink
 	cli.udpMu.Unlock()
 	if l == nil {
-		return 0, false
+		return 0
 	}
-	return l.ID(), heard == l
+	return l.ID()
 }
 
 // TestAnIdleClientMakesANewSessionWhenTheServerIsStartedAgain ports the
-// idle-client keepalive check from upstream reach_test.go: an idle client
-// whose answered keepalives stop being answered makes a new session, while a
-// client of a server that has answered none is not given up on for that.
+// idle-client restart check from upstream reach_test.go to 310.29: the server
+// no longer answers keepalives itself, so an idle client keeps its session
+// while its server lives, finds the session silent when the server starts
+// again with none of its sessions, and makes another.
 func TestAnIdleClientMakesANewSessionWhenTheServerIsStartedAgain(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	psk := DerivePSKCached("idle client keepalive test pre-shared key, long")
 	cfg := rc3LookBaseConfig(psk, "")
-	cfg.Failover = 500 * time.Millisecond
 	srvConn := udpListen(t)
 	t.Cleanup(func() { _ = srvConn.Close() })
 	startServer := func(conn net.PacketConn) (context.CancelFunc, chan struct{}, *Server) {
@@ -60,24 +56,18 @@ func TestAnIdleClientMakesANewSessionWhenTheServerIsStartedAgain(t *testing.T) {
 		return startTestClient(t, ctx, srvConn.LocalAddr().String(), cfg, nil, time.Second, noopClientHandler{})
 	}
 	cli := startClient()
-	unanswered := startClient()
+	was := uint32(0)
 	end := time.Now().Add(5 * time.Second)
-	for {
-		_, a := idleSessionState(cli)
-		_, b := idleSessionState(unanswered)
-		if a && b {
-			break
-		}
+	for was == 0 {
+		was = idleSessionID(cli)
 		if time.Now().After(end) {
-			t.Fatal("the server answered no keepalive in 5 s")
+			t.Fatal("the client made no session in 5 s")
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	was, _ := idleSessionState(cli)
-	other, _ := idleSessionState(unanswered)
 	time.Sleep(3 * time.Second)
-	if now, _ := idleSessionState(cli); now != was {
-		t.Fatalf("an idle client whose keepalives were answered made a new session (%d, was %d)", now, was)
+	if now := idleSessionID(cli); now != was {
+		t.Fatalf("an idle client made a new session while its server was up (%d, was %d)", now, was)
 	}
 	// The server starts again on the same address, with none of its sessions.
 	stop1()
@@ -94,9 +84,6 @@ func TestAnIdleClientMakesANewSessionWhenTheServerIsStartedAgain(t *testing.T) {
 		<-done2
 		_ = srv2.Close()
 	})
-	unanswered.mu.Lock()
-	unanswered.kaReply = nil // as with a server that answers no keepalive
-	unanswered.mu.Unlock()
 	has := func(session uint32) bool {
 		srv2.mu.Lock()
 		defer srv2.mu.Unlock()
@@ -104,16 +91,12 @@ func TestAnIdleClientMakesANewSessionWhenTheServerIsStartedAgain(t *testing.T) {
 	}
 	end = time.Now().Add(8 * time.Second)
 	for {
-		if now, _ := idleSessionState(cli); now != was && has(now) {
+		if now := idleSessionID(cli); now != 0 && now != was && has(now) {
 			break
 		}
 		if time.Now().After(end) {
 			t.Fatal("the idle client has no session with the server 8 s after its new start")
 		}
 		time.Sleep(20 * time.Millisecond)
-	}
-	time.Sleep(2 * time.Second)
-	if now, _ := idleSessionState(unanswered); now != other {
-		t.Fatalf("a client of a server that answers no keepalive made a new session for want of an answer (%d, was %d)", now, other)
 	}
 }

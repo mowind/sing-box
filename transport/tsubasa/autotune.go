@@ -13,8 +13,6 @@ const (
 )
 
 type tuneCfg struct {
-	delta    float64
-	fecMin   int
 	obfsMode ObfsMode
 }
 
@@ -40,14 +38,6 @@ func sweepConfigs(ctx context.Context, configs []tuneCfg, apply func(tuneCfg), m
 }
 
 func (c *Client) tuneSpace() []tuneCfg {
-	deltas := []float64{0}
-	if c.cfg.CC {
-		deltas = []float64{0.5, 0.1}
-	}
-	fecMins := []int{0}
-	if c.cfg.FEC.Enabled {
-		fecMins = []int{1, 3}
-	}
 	modes := []ObfsMode{c.cfg.ObfsMode}
 	if c.cfg.Obfs {
 		switch c.cfg.ObfsMode {
@@ -60,26 +50,13 @@ func (c *Client) tuneSpace() []tuneCfg {
 		}
 	}
 	var out []tuneCfg
-	for _, d := range deltas {
-		for _, f := range fecMins {
-			for _, m := range modes {
-				out = append(out, tuneCfg{delta: d, fecMin: f, obfsMode: m})
-			}
-		}
+	for _, m := range modes {
+		out = append(out, tuneCfg{obfsMode: m})
 	}
 	return out
 }
 
 func (c *Client) applyTune(cfg tuneCfg) {
-	c.udpMu.Lock()
-	l := c.udpLink
-	c.udpMu.Unlock()
-	if l != nil && cfg.delta > 0 {
-		l.SetDelta(cfg.delta)
-	}
-	if cfg.fecMin > 0 {
-		c.autoFecMin.Store(int64(cfg.fecMin))
-	}
 	if c.obf != nil {
 		c.obf.SetMode(cfg.obfsMode)
 	}
@@ -169,7 +146,7 @@ func (c *Client) autotuneLoop(ctx context.Context) {
 		c.lastScore.Store(int32(score))
 		c.lastVerdict.Store(ScoreVerdict(score))
 		if c.logger != nil {
-			c.logger.Info("tsubasa: autotune chose delta=", best.delta, " fec_min=", best.fecMin, " obfs=", best.obfsMode.String(), " (score ", score, "/100)")
+			c.logger.Info("tsubasa: autotune chose obfs=", best.obfsMode.String(), " (score ", score, "/100)")
 		}
 		if !c.holdUntilRetune(ctx, retune, score, dropThresh) {
 			return

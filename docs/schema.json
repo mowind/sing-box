@@ -5707,6 +5707,9 @@
                 "$ref": "#/$defs/ServerOptions"
               }
             },
+            "link": {
+              "type": "string"
+            },
             "system": {
               "type": "boolean"
             },
@@ -5760,6 +5763,9 @@
               "$ref": "#/$defs/TsubasaCCOptions"
             },
             "window": {
+              "type": "string"
+            },
+            "conn_window": {
               "type": "string"
             },
             "policy": {
@@ -5828,9 +5834,6 @@
             "keepalive": {
               "$ref": "#/$defs/Duration"
             },
-            "failover": {
-              "$ref": "#/$defs/Duration"
-            },
             "udp_timeout": {
               "$ref": "#/$defs/Duration"
             },
@@ -5848,6 +5851,9 @@
             },
             "hop": {
               "$ref": "#/$defs/Duration"
+            },
+            "server_port_range": {
+              "type": "string"
             },
             "via": {
               "type": "string"
@@ -5978,6 +5984,9 @@
               "$ref": "#/$defs/TsubasaCCOptions"
             },
             "window": {
+              "type": "string"
+            },
+            "conn_window": {
               "type": "string"
             },
             "policy": {
@@ -18897,9 +18906,6 @@
         },
         "delta": {
           "type": "number"
-        },
-        "compete": {
-          "type": "boolean"
         }
       },
       "additionalProperties": false
@@ -18944,7 +18950,9 @@
           "type": "string",
           "enum": [
             "none",
-            "tls"
+            "tls",
+            "quic",
+            "dtls"
           ]
         }
       },
@@ -18989,6 +18997,9 @@
               }
             }
           ]
+        },
+        "streams_only": {
+          "type": "boolean"
         },
         "refuse": {
           "type": "string"

@@ -37,8 +37,8 @@ title: Tsubasa Client
   "calibrate": true,
   "discover_mtu": true,
   "keepalive": "25s",
-  "failover": "5s",
   "window": "",
+  "conn_window": "",
   "policy": "auto",
   "disable_pq": false,
   "on_demand": false,
@@ -46,8 +46,7 @@ title: Tsubasa Client
   "autotune": "",
   "cc": {
     "enabled": false,
-    "delta": 0.5,
-    "compete": false
+    "delta": 0.5
   },
   "obfs": {
     "enabled": false,
@@ -204,13 +203,13 @@ Probe maximum working wire payload size during startup calibration. Defaults to 
 
 Keepalive interval on quiet links.
 
-### failover
-
-Silent-path threshold before failing over traffic to another path. Defaults to `5s`.
-
 ### window
 
 Drop-window packet size range in IPv4 total bytes (e.g. `400-1400`, `auto`, `none`, or `0`).
+
+### conn_window
+
+Connection window for streams, e.g. `32M` (`K`/`M`/`G` suffixes accepted): how far a connection's streams may run ahead of its reader, all together. Defaults to `32M`; one stream has a quarter of it at most. When the process has a memory limit (`memory_limit` or `GOMEMLIMIT`) whose quarter is below `32M`, the default is a quarter of the limit, never below `256K`.
 
 ### policy
 
@@ -234,7 +233,7 @@ Optional re-tuning interval (e.g. `30m`). When set, empirically sweeps enabled k
 
 ### cc
 
-Optional delay-based Copa congestion control (`enabled`, `delta`, `compete`) for UDP packet mode.
+Optional delay-based Copa congestion control (`enabled`, `delta`) for UDP packet mode.
 
 ### obfs
 

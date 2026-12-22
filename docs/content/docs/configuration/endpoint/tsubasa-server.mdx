@@ -20,6 +20,7 @@ title: Tsubasa Server
       "password": "alice-password",
       "psk": "",
       "address": ["10.9.0.10/32"],
+      "streams_only": false,
       "refuse": ""
     }
   ],
@@ -43,6 +44,7 @@ title: Tsubasa Server
   "udp_nat_max": 0,
   "idle_timeout": "2m",
   "window": "",
+  "conn_window": "",
   "policy": "auto",
   "disable_pq": false,
   "obfs": {
@@ -71,8 +73,7 @@ title: Tsubasa Server
   },
   "cc": {
     "enabled": false,
-    "delta": 0.5,
-    "compete": false
+    "delta": 0.5
   }
 }
 ```
@@ -99,7 +100,7 @@ Pre-derived 32-byte shared key encoded as base64 or 64-character hex (generated 
 
 ### users
 
-Per-user credentials (`password` or `psk`, mutually exclusive), optional source prefix restrictions (`address`), and optional revocation reason (`refuse`). When `refuse` is non-empty, handshakes under that user's credential are silently dropped and logged with rate limiting as a revocation tripwire.
+Per-user credentials (`password` or `psk`, mutually exclusive), optional source prefix restrictions (`address`), optional `streams_only` flag, and optional revocation reason (`refuse`). A user with `streams_only: true` is served streams only: the client has no inner address, its inner packets are refused, and `address` must be empty; the server must accept streams. When `refuse` is non-empty, handshakes under that user's credential are silently dropped and logged with rate limiting as a revocation tripwire.
 
 ### workers
 
@@ -181,6 +182,10 @@ Session idle timeout before cleanup. Defaults to `2m`.
 
 Drop-window packet size range in IPv4 total bytes (e.g. `400-1400`, `auto`, `none`, or `0`).
 
+### conn_window
+
+Connection window for streams, e.g. `32M` (`K`/`M`/`G` suffixes accepted): how far a connection's streams may run ahead of its reader, all together. Defaults to `32M`; one stream has a quarter of it at most. When the process has a memory limit (`memory_limit` or `GOMEMLIMIT`) whose quarter is below `32M`, the default is a quarter of the limit, never below `256K`.
+
 ### policy
 
 Sizing policy: `auto` (default), `padup`, or `split`.
@@ -215,4 +220,4 @@ Wire protocol 1 is unchanged: handshake and packets interoperate with 1.0.0-rc.2
 
 ### cc
 
-Optional delay-based Copa congestion control (`enabled`, `delta`, `compete`) for UDP packet mode.
+Optional delay-based Copa congestion control (`enabled`, `delta`) for UDP packet mode.

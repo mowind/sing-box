@@ -74,7 +74,7 @@ func encodeBare(l *Link, c classed) ([]byte, bool) {
 	if !l.Has(CapCarry) {
 		return nil, false
 	}
-	w, err := l.EncodeStream(c.channel, c.b)
+	w, err := l.EncodeStream(c.channel, c.b, false)
 	return w, err == nil
 }
 
@@ -376,7 +376,7 @@ func writeCarried(chain *Client, cl classed) error {
 		ul, conns := chain.udpLink, chain.udpConns
 		chain.udpMu.Unlock()
 		if ul != nil && len(conns) > 0 && ul.Has(CapCarry) {
-			if err := chain.sendStream(cl.channel, cl.b); err == nil {
+			if err := chain.sendStream(cl.channel, cl.b, false); err == nil {
 				return nil
 			}
 		}
@@ -384,7 +384,7 @@ func writeCarried(chain *Client, cl classed) error {
 		tl, tc := chain.tcpLink, chain.tcpConn
 		chain.tcpMu.Unlock()
 		if tl != nil && tc != nil && tl.Has(CapCarry) {
-			w, err := tl.EncodeStream(cl.channel, cl.b)
+			w, err := tl.EncodeStream(cl.channel, cl.b, false)
 			if err != nil {
 				return err
 			}
@@ -410,7 +410,7 @@ const CarriedOverhead = carryHdr
 func carriedConfig(cfg Config) Config {
 	cfg.FEC = FECConfig{}
 	cfg.Win = Window{}
-	cfg.CC, cfg.CCCompete = false, false
+	cfg.CC = false
 	cfg.Obfs, cfg.ObfsMode, cfg.Look, cfg.LookName, cfg.LookTarget = false, ObfsModePlain, "", "", ""
 	cfg.Transport, cfg.Paths, cfg.Hop, cfg.ServerPortRange, cfg.Autotune = "", 1, 0, PortRange{}, 0
 	return cfg

@@ -37,7 +37,6 @@ type TsubasaStreamsOptions struct {
 type TsubasaCCOptions struct {
 	Enabled bool    `json:"enabled,omitempty"`
 	Delta   float64 `json:"delta,omitempty"`
-	Compete bool    `json:"compete,omitempty"`
 }
 
 type TsubasaEndpointOptions struct {
@@ -54,6 +53,7 @@ type TsubasaEndpointOptions struct {
 	Streams      *TsubasaStreamsOptions `json:"streams,omitempty"`
 	CC           *TsubasaCCOptions      `json:"cc,omitempty"`
 	Window       string                 `json:"window,omitempty"`
+	ConnWindow   string                 `json:"conn_window,omitempty"`
 	Policy       string                 `json:"policy,omitempty" enum:"auto,padup,split"`
 	DisablePQ    bool                   `json:"disable_pq,omitempty"`
 	MaxRate      string                 `json:"max_rate,omitempty"`
@@ -75,7 +75,6 @@ type TsubasaClientEndpointOptions struct {
 	Calibrate       *bool                            `json:"calibrate,omitempty"`
 	DiscoverMTU     *bool                            `json:"discover_mtu,omitempty"`
 	Keepalive       badoption.Duration               `json:"keepalive,omitempty"`
-	Failover        badoption.Duration               `json:"failover,omitempty"`
 	UDPTimeout      badoption.Duration               `json:"udp_timeout,omitempty"`
 	OnDemand        bool                             `json:"on_demand,omitempty"`
 	ReportInterval  badoption.Duration               `json:"report_interval,omitempty"`
@@ -88,11 +87,12 @@ type TsubasaClientEndpointOptions struct {
 }
 
 type TsubasaServerUser struct {
-	Name     string                           `json:"name,omitempty"`
-	Password string                           `json:"password,omitempty"`
-	PSK      string                           `json:"psk,omitempty"`
-	Address  badoption.Listable[netip.Prefix] `json:"address,omitempty"`
-	Refuse   string                           `json:"refuse,omitempty"`
+	Name        string                           `json:"name,omitempty"`
+	Password    string                           `json:"password,omitempty"`
+	PSK         string                           `json:"psk,omitempty"`
+	Address     badoption.Listable[netip.Prefix] `json:"address,omitempty"`
+	StreamsOnly bool                             `json:"streams_only,omitempty"`
+	Refuse      string                           `json:"refuse,omitempty"`
 }
 
 type TsubasaServerEndpointOptions struct {

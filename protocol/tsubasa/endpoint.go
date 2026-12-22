@@ -106,6 +106,13 @@ func buildBaseConfig(role string, opts option.TsubasaEndpointOptions, logger log
 	if err != nil {
 		return tsubasa.Config{}, false, false, fmt.Errorf("%smax_rate: %w", rolePrefix, err)
 	}
+	connWindow, err := parseConnWindow(opts.ConnWindow)
+	if err != nil {
+		return tsubasa.Config{}, false, false, fmt.Errorf("%sconn_window: %w", rolePrefix, err)
+	}
+	if connWindow == 0 {
+		connWindow = defaultConnWindow()
+	}
 
 	var fecCfg tsubasa.FECConfig
 	if opts.FEC != nil && opts.FEC.Enabled {
@@ -131,6 +138,9 @@ func buildBaseConfig(role string, opts option.TsubasaEndpointOptions, logger log
 		reorderDepth = opts.Reorder.Depth
 		reorderHold = time.Duration(opts.Reorder.Hold)
 	}
+	if reorderDepth < 0 || reorderDepth > 1<<16 {
+		return tsubasa.Config{}, false, false, fmt.Errorf("%sreorder depth %d out of range 0..65536", rolePrefix, reorderDepth)
+	}
 
 	streamsTCP := true
 	var streamsUDP, noTailRepair bool
@@ -142,12 +152,11 @@ func buildBaseConfig(role string, opts option.TsubasaEndpointOptions, logger log
 		noTailRepair = opts.Streams.NoTailRepair
 	}
 
-	var ccEnabled, ccCompete bool
+	var ccEnabled bool
 	var ccDelta float64
 	if opts.CC != nil && opts.CC.Enabled {
 		ccEnabled = true
 		ccDelta = opts.CC.Delta
-		ccCompete = opts.CC.Compete
 	}
 
 	cfg := tsubasa.Config{
@@ -164,11 +173,11 @@ func buildBaseConfig(role string, opts option.TsubasaEndpointOptions, logger log
 		ReorderHold:  reorderHold,
 		CC:           ccEnabled,
 		CCDelta:      ccDelta,
-		CCCompete:    ccCompete,
 		DisablePQ:    opts.DisablePQ,
 		Streams:      streamsTCP || streamsUDP,
 		Datagrams:    streamsUDP,
 		NoTailRepair: noTailRepair,
+		ConnWindow:   connWindow,
 		// A process told how much memory to keep within holds less of what its
 		// streams have not sent, as yamabiko does (see sendBufferFor there).
 		StreamSendBuffer: defaultStreamSendBuffer(),

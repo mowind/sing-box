@@ -162,15 +162,22 @@ func NewServerEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 		if userPSK == nil {
 			return nil, E.New("tsubasa-server: user ", user.Name, " missing password or psk")
 		}
+		if user.StreamsOnly && len(user.Address) > 0 {
+			return nil, E.New("tsubasa-server: user ", user.Name, " is served streams only and holds inner addresses")
+		}
+		if user.StreamsOnly && !cfg.Streams {
+			return nil, E.New("tsubasa-server: user ", user.Name, " is served streams only, and the server takes no streams: it could do nothing")
+		}
 		allowed := make([]netip.Prefix, 0, len(user.Address))
 		for _, prefix := range user.Address {
 			allowed = append(allowed, prefix.Masked())
 		}
 		cfg.Peers = append(cfg.Peers, tsubasa.Peer{
-			Name:       user.Name,
-			PSK:        userPSK,
-			AllowedIPs: allowed,
-			Refuse:     user.Refuse,
+			Name:        user.Name,
+			PSK:         userPSK,
+			AllowedIPs:  allowed,
+			Refuse:      user.Refuse,
+			StreamsOnly: user.StreamsOnly,
 		})
 	}
 	if carryPSK != nil {

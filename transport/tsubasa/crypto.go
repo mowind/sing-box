@@ -26,7 +26,7 @@ const (
 	CapStream    = crypto.CapStream
 	CapDatagram  = crypto.CapDatagram
 	CapCarry     = crypto.CapCarry
-	CapOldStream = crypto.CapOldStream
+	CapHops      = crypto.CapHops
 	Capabilities = crypto.Capabilities
 
 	// ProtocolVersion and MinProtocolVersion keep the rc.2 names for the

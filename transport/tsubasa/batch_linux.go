@@ -109,6 +109,9 @@ func (w *udpBatchWriter) writeBatch(pkts [][]byte, addr net.Addr, segment bool) 
 		return nil
 	}
 	if w.set != nil {
+		if w.set.known.Load() == 0 {
+			return w.per[0].writeBatch(pkts, addr, segment) // every flow is answered from the first socket
+		}
 		ua := asUDPAddr(addr)
 		if ua == nil {
 			return errors.New("tsubasa: batch address is not UDP")

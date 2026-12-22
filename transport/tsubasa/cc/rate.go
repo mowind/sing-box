@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
-package rstream
+package cc
 
 import (
 	"math"
@@ -8,12 +8,12 @@ import (
 	"time"
 )
 
-// bbr decides how fast a connection sends, after BBR (Cardwell et al., 2016):
+// Rate decides how fast a path is sent on, after BBR (Cardwell et al., 2016):
 // it models the path as a bottleneck rate and a minimum round trip, measured
 // from the rate at which packets are delivered, and paces at a gain over that
 // rate. Loss is not the signal; on a path that drops at random, which loses a
 // share of every rate alike, that is what keeps it from slowing down.
-type bbr struct {
+type Rate struct {
 	mss      int
 	initCwnd int
 
@@ -40,14 +40,14 @@ type bbr struct {
 
 	// Startup ends early when the round trip grows: a queue is building, and
 	// what startup sends beyond it would overflow the bottleneck's buffer.
-	roundMinRTT   time.Duration // the shortest sample of the round under way
+	roundMinRTT   time.Duration // the shortest of the round under way, as the way out alone makes it (rateSample.out)
 	inflatedRound int           // consecutive rounds whose shortest sample showed a queue
 	hold          bool          // a Careful Resume jump is being validated: startup's exits wait
 	ceiling       float64       // after a validated jump: the remembered rate, where startup stops
 
 	// Loss that does not depend on the sending rate is the path's, not a queue's
 	// (fate, below): the rate is raised to make up for it.
-	fate       [3]phaseFate // by the gain a packet was sent under: below 1, 1, above 1
+	fate       [2]phaseFate // by the gain a packet was sent under: below 1, and 1
 	lossDown   float64      // loss of packets sent while draining (below the estimate): EWMA
 	lossUp     float64      // and of those sent while cruising at it
 	fateRuns   int          // samples of the draining loss folded in
@@ -78,6 +78,30 @@ type bbr struct {
 	lastRound  float64   // bytes per second the round that ended last delivered
 	prevRound  float64   // and the one before it
 	lossRounds int
+
+	// Startup's top: what became of what its last two rounds sent, the
+	// highest it sent at; and, when it ended with nothing of the path's own
+	// loss measured yet and something lost, whether it may have ended on a
+	// line rather than a knee (againOnLine, below).
+	lastFate, topFate phaseFate
+	startFate         phaseFate // and of all its rounds together
+	topOpen           bool
+	drained           bool // drain has emptied what startup put in the queue: what it sends now goes below the rate
+
+	cr careful // a remembered rate being tried (resume.go)
+
+	// What the sender leaves between its sends while it has something to
+	// send (Gap), smoothed, and how far the gaps lie from that: the queue
+	// the path is to hold on the way out so as not to wait for it (keep).
+	// And that queue, shortest in the round under way and in the last.
+	gapMean, gapDev time.Duration
+	qRound, qLast   time.Duration
+	qSeen           bool
+	// The longest queue on the way out that the last probe, and the drain
+	// after it, were told of; and whether it was more than keep: the path
+	// queues what is sent above its rate, and does not drop it.
+	qProbe time.Duration
+	queues bool
 }
 
 // phaseFate counts the bytes sent under one gain that arrived and were lost.
@@ -114,6 +138,10 @@ const (
 	initCwndPackets    = 32
 )
 
+// FirstWindow is how many packets a path is sent before anything is known of
+// it: a first flight.
+const FirstWindow = initCwndPackets
+
 func (m bbrMode) String() string {
 	switch m {
 	case bbrStartup:
@@ -130,13 +158,13 @@ func (m bbrMode) String() string {
 
 var probeBWGains = [8]float64{1.25, 0.75, 1, 1, 1, 1, 1, 1}
 
-func newBBR(mss int) *bbr {
-	b := &bbr{mss: mss, initCwnd: initCwndPackets * mss, rng: rand.New(rand.NewSource(time.Now().UnixNano()))}
+func NewRate(mss int) *Rate {
+	b := &Rate{mss: mss, initCwnd: initCwndPackets * mss, rng: rand.New(rand.NewSource(time.Now().UnixNano()))}
 	b.enterStartup()
 	return b
 }
 
-func (b *bbr) enterStartup() {
+func (b *Rate) enterStartup() {
 	b.mode, b.pacingGain, b.cwndGain = bbrStartup, bbrHighGain, bbrHighGain
 }
 
@@ -146,26 +174,48 @@ type rateSample struct {
 	priorDelivered uint64  // delivered when the newest acknowledged packet was sent
 	appLimited     bool
 	rtt            time.Duration // 0 when none
+	// out is the round trip as the way out alone would have it: the
+	// shortest round trip plus the queue on the way to the peer. A queue is
+	// this sender's to answer for where its packets wait in it; one on the
+	// way back is the other direction's traffic. 0 when none.
+	out time.Duration
+	// queue is the queue on the way out; valid when out is.
+	queue time.Duration
 }
 
 // onAck folds in a report: delivered is the connection's delivered bytes after it,
 // inflight the bytes still unacknowledged.
-func (b *bbr) onAck(now time.Time, delivered uint64, rs rateSample, inflight int) {
-	if rs.rtt > 0 && (b.roundMinRTT == 0 || rs.rtt < b.roundMinRTT) {
-		b.roundMinRTT = rs.rtt
+func (b *Rate) onAck(now time.Time, delivered uint64, rs rateSample, inflight int) {
+	if rs.out > 0 && (b.roundMinRTT == 0 || rs.out < b.roundMinRTT) {
+		b.roundMinRTT = rs.out
+	}
+	if rs.out > 0 && (!b.qSeen || rs.queue < b.qRound) {
+		b.qRound, b.qSeen = rs.queue, true
+	}
+	if rs.out > 0 && b.mode == bbrProbeBW && b.cycleIdx < 2 && rs.queue > b.qProbe {
+		b.qProbe = rs.queue
 	}
 	if rs.priorDelivered >= b.nextRoundAt {
 		b.round++
 		b.nextRoundAt = delivered
 		b.checkFullPipe(rs)
-		b.checkStartupQueue()
+		b.checkStartupQueue(rs.appLimited)
 		b.roundMinRTT = 0
+		if b.qSeen {
+			b.qLast, b.qSeen = b.qRound, false
+		}
 		f := b.roundFate
+		if b.mode == bbrStartup {
+			b.topFate = phaseFate{b.lastFate.delivered + f.delivered, b.lastFate.lost + f.lost}
+			b.lastFate = f
+			b.startFate.delivered += f.delivered
+			b.startFate.lost += f.lost
+		}
 		b.prevRound, b.lastRound = b.lastRound, 0
 		if d := now.Sub(b.roundAt); !b.roundAt.IsZero() && d > 0 {
 			b.lastRound = f.delivered / d.Seconds()
 		}
-		if f.delivered+f.lost >= float64(lossRoundPackets*b.mss) && f.lost > f.delivered {
+		if f.delivered+f.lost >= float64(lossRoundPackets*b.mss) && b.pastLine(f) {
 			b.lossRounds++
 		} else {
 			b.lossRounds = 0 // a round that says too little says nothing, of the rounds before it either
@@ -194,6 +244,12 @@ func (b *bbr) onAck(now time.Time, delivered uint64, rs rateSample, inflight int
 	if rs.rtt > 0 {
 		if b.minRTT == 0 || rs.rtt <= b.minRTT || (stale && rs.appLimited && b.mode != bbrProbeRTT) {
 			b.minRTT, b.minAt = rs.rtt, now
+		} else if rs.rtt <= b.minRTT+b.keep() && b.mode != bbrProbeRTT {
+			// No longer than the queue this sender keeps on purpose: the
+			// path is as short as it was, and nothing needs emptying to see
+			// it. (ProbeRTT, which empties it, came every ten seconds and
+			// took a fifth of a second at half the rate.)
+			b.minAt = now
 		}
 		if b.mode == bbrProbeRTT && !b.probeRTTUntil.IsZero() && (b.probeRTTMin == 0 || rs.rtt < b.probeRTTMin) {
 			b.probeRTTMin = rs.rtt
@@ -203,6 +259,12 @@ func (b *bbr) onAck(now time.Time, delivered uint64, rs rateSample, inflight int
 	case bbrStartup:
 		if b.filled {
 			b.mode, b.pacingGain, b.cwndGain = bbrDrain, 1/bbrHighGain, bbrHighGain
+			b.drained = false
+			// A start that ended with a queue building filled the path --
+			// a path's line has no queue before its knee -- and one at a
+			// remembered rate was told it; one that lost nothing has nothing
+			// to make up for. Any other may have ended on its path's line.
+			b.topOpen = b.fateRuns == 0 && b.topFate.lost > 0 && b.inflatedRound == 0 && b.ceiling == 0 && !b.hold
 		}
 	case bbrDrain:
 		// What is in flight is counted as sent, the path's worth as
@@ -210,7 +272,14 @@ func (b *bbr) onAck(now time.Time, delivered uint64, rs rateSample, inflight int
 		// the queue has gone. Unscaled, past two thirds lost the sender
 		// never came down to it and stayed in drain while its estimate fell.
 		if float64(inflight) <= float64(b.bdp())*b.lossFactor() {
-			b.enterProbeBW(now)
+			b.drained = true
+			if b.topOpen {
+				// Below the rate until what is lost there is known: drain
+				// is the curve's point under the start's top.
+				b.pacingGain = probeBWGains[1]
+			} else {
+				b.enterProbeBW(now)
+			}
 		}
 	case bbrProbeBW:
 		b.advanceCycle(now, inflight)
@@ -249,8 +318,15 @@ func (b *bbr) onAck(now time.Time, delivered uint64, rs rateSample, inflight int
 // trip shows a queue: the pipe is full, whatever the rate samples still say.
 // Random loss leaves round trips alone, so unlike a loss-based exit this does
 // not end startup early on a path that merely drops packets.
-func (b *bbr) checkStartupQueue() {
-	if b.mode != bbrStartup || b.filled || b.hold || b.minRTT == 0 || b.roundMinRTT == 0 {
+//
+// A round in which this end had nothing to fill the path with says nothing:
+// the queue its round trips show is not one it made. (An end that only
+// acknowledges a download sees its round trips lengthen by the download's
+// queue on the way back; taken for a full pipe, that ended startup at the
+// rate of the acknowledgements, and an upload after it took three seconds to
+// climb from there.)
+func (b *Rate) checkStartupQueue(appLimited bool) {
+	if b.mode != bbrStartup || b.filled || b.hold || appLimited || b.minRTT == 0 || b.roundMinRTT == 0 {
 		return
 	}
 	limit := time.Duration(float64(b.minRTT)*startupQueueRTT) + 2*time.Millisecond
@@ -276,12 +352,19 @@ func (b *bbr) checkStartupQueue() {
 // path's loss.
 const phaseUncounted = 3
 
-func (b *bbr) phase(appLimited bool) uint8 {
+func (b *Rate) phase(appLimited bool) uint8 {
 	switch {
-	case appLimited:
+	case appLimited && b.mode != bbrStartup && b.pacingGain <= 1:
 		return 0
 	case b.mode == bbrDrain:
-		return 0 // emptying the queue startup built: what is lost now, the path lost
+		if b.drained {
+			return 0 // what startup put in the queue is gone: what is lost now, the path lost
+		}
+		return phaseUncounted // behind what startup put in the queue, or a limiter's burst it spent
+	case b.mode == bbrStartup:
+		// Whether or not the sender has more to send, startup paces it above
+		// the estimate: what it loses says nothing of the path's own loss.
+		return phaseUncounted
 	case b.mode != bbrProbeBW:
 		return phaseUncounted // startup, ProbeRTT
 	case b.pacingGain < 1:
@@ -295,10 +378,10 @@ func (b *bbr) phase(appLimited bool) uint8 {
 // fateOf records what became of packets sent in phase: so many bytes of
 // them delivered, so many lost. A report settles packets several at a time
 // and says how much of them arrived, not which: each takes its share.
-func (b *bbr) fateOf(phase uint8, delivered, lost float64) {
+func (b *Rate) fateOf(phase uint8, delivered, lost float64) {
 	b.roundFate.lost += lost
 	b.roundFate.delivered += delivered
-	if phase > 2 {
+	if phase > 1 {
 		return
 	}
 	b.fate[phase].lost += lost
@@ -316,9 +399,13 @@ func (b *bbr) fateOf(phase uint8, delivered, lost float64) {
 // loss that is not random after all -- and nothing is made up for until it
 // stops. (The probe above the rate is left out: there, a queue overflowing is
 // how the ceiling is found.)
-func (b *bbr) foldFate() {
+func (b *Rate) foldFate() {
 	const minBytes = 64 << 10
-	if d := b.fate[0]; d.delivered+d.lost >= minBytes {
+	need := float64(minBytes)
+	if b.fateRuns == 0 {
+		need = float64(lossRoundPackets * b.mss) // the first says what it can: againOnLine weighs it by its count
+	}
+	if d := b.fate[0]; d.delivered+d.lost >= need {
 		ld := d.lost / (d.delivered + d.lost)
 		if b.fateRuns == 0 {
 			b.lossDown = ld
@@ -327,6 +414,10 @@ func (b *bbr) foldFate() {
 		}
 		b.fateRuns++
 		b.fate[0] = phaseFate{}
+		if b.topOpen {
+			b.topOpen = false
+			b.againOnLine(d)
+		}
 	}
 	if u := b.fate[1]; u.delivered+u.lost >= minBytes {
 		lu := u.lost / (u.delivered + u.lost)
@@ -338,7 +429,6 @@ func (b *bbr) foldFate() {
 		b.cruiseRuns++
 		b.fate[1] = phaseFate{}
 	}
-	b.fate[2] = phaseFate{}
 	b.congested = b.cruiseRuns > 0 && b.fateRuns > 0 && b.lossUp > b.lossDown+max(0.02, b.lossDown/2)
 }
 
@@ -354,7 +444,7 @@ type cycleFate struct {
 
 // cycleID is what a packet sent now carries so that its fate is counted with
 // its cycle's: 0 outside the cycles, and for a sender with no more to send.
-func (b *bbr) cycleID(appLimited bool) uint8 {
+func (b *Rate) cycleID(appLimited bool) uint8 {
 	if b.mode != bbrProbeBW {
 		return 0
 	}
@@ -367,7 +457,7 @@ func (b *bbr) cycleID(appLimited bool) uint8 {
 }
 
 // cycleFateOf counts a packet's fate with the cycle that sent it.
-func (b *bbr) cycleFateOf(id, phase uint8, delivered, lost float64) {
+func (b *Rate) cycleFateOf(id, phase uint8, delivered, lost float64) {
 	if id == 0 || phase > 2 {
 		return
 	}
@@ -382,7 +472,7 @@ func (b *bbr) cycleFateOf(id, phase uint8, delivered, lost float64) {
 
 // beginCycle opens a gain cycle. The one before it is judged two rounds on,
 // after this one's probe and drain: its packets have met their fate by then.
-func (b *bbr) beginCycle(full bool) {
+func (b *Rate) beginCycle(full bool) {
 	b.cycles++
 	// At a rate the last probes found no room above, a probe is made every
 	// second, fourth, then eighth cycle: each sends a quarter of a round's
@@ -429,7 +519,7 @@ func (b *bbr) beginCycle(full bool) {
 // raise of the probe's own quarter that holds is the end of the knee.
 //
 // A path with no limiter never sets a knee, and is paced as before.
-func (b *bbr) judgeCycle(c cycleFate) {
+func (b *Rate) judgeCycle(c cycleFate) {
 	if !c.full || c.n < b.since || b.mode != bbrProbeBW {
 		return
 	}
@@ -459,13 +549,11 @@ func (b *bbr) judgeCycle(c cycleFate) {
 	again := func() { b.sum, b.sumCruise, b.since = [3]phaseFate{}, 0, b.cycles+1 } // the rate changes: what follows is judged by itself
 	switch {
 	case over && (none || b.raised):
-		b.knee = delivered
-		b.bw.reset(b.round, b.knee)
 		if b.raised {
 			b.kneeWait = min(2*max(b.kneeWait, 1), 64)
 		}
-		b.raised, b.kneeStep, b.kneeClean, b.fruitless = false, 1.0/32, 0, 0
-		again()
+		b.raised = false
+		b.setKnee(delivered)
 	case over:
 		// Lost at the rate, and the probe's extra not clearly lost: no word yet.
 	case b.knee > 0 && (room || b.raised):
@@ -496,6 +584,15 @@ func (b *bbr) judgeCycle(c cycleFate) {
 	}
 }
 
+// setKnee holds the estimate at v, the rate a path with a limiter passes:
+// what is measured above it is the limiter's saved-up burst (onAck).
+func (b *Rate) setKnee(v float64) {
+	b.knee = v
+	b.bw.reset(b.round, v)
+	b.kneeStep, b.kneeClean, b.fruitless = 1.0/32, 0, 0
+	b.sum, b.sumCruise, b.since = [3]phaseFate{}, 0, b.cycles+1 // the rate changes: what follows is judged by itself
+}
+
 // kneePackets is the fewest packets under each gain that a cycle's judgement
 // rests on.
 const kneePackets = 30
@@ -511,10 +608,11 @@ const kneePackets = 30
 // Loss alone does not say so: on the paths this is for it is the path's own,
 // and it comes and goes. What says so is that more is sent and no more
 // arrives. Startup doubles what it sends each round, and on a path that loses
-// at random what arrives doubles with it; rounds that lose more than they
-// deliver and deliver alike are a path that passes a rate and no more.
-// Startup is then over, and the estimate is what those rounds delivered.
-func (b *bbr) overrun() {
+// at random what arrives doubles with it; rounds that lose more than the
+// path's line accounts for (pastLine) and deliver alike are a path that
+// passes a rate and no more. Startup is then over, and the estimate is what
+// those rounds delivered.
+func (b *Rate) overrun() {
 	if b.mode != bbrStartup || b.hold || b.lossRounds < lossRoundsOver {
 		return
 	}
@@ -526,6 +624,62 @@ func (b *bbr) overrun() {
 		b.bw.reset(b.round, hi)
 	}
 	b.filled = true
+}
+
+// pastLine reports whether a round lost more than the path's line accounts
+// for: more than chance makes, less often than LossAlarm, of the share lost
+// below the rate, where that has been measured. Before it has, a round that
+// lost more than it delivered (as a limiter's does at twice its rate, and a
+// path losing half at random does at any rate: againOnLine tells them apart).
+func (b *Rate) pastLine(f phaseFate) bool {
+	if b.fateRuns == 0 || b.congested || b.mss <= 0 {
+		return f.lost > f.delivered
+	}
+	n, k := int((f.delivered+f.lost)/float64(b.mss)+0.5), int(f.lost/float64(b.mss)+0.5)
+	edge := 1 / float64(n+2) // a share of none or all would make any other count impossible
+	return TooMany(n, k, min(max(b.lossDown, edge), 1-edge))
+}
+
+// againOnLine says what the start that has just ended was stopped by. Its
+// rounds are points of the path's curve of what arrives for what is sent,
+// each at twice the rate of the one before, and what drain sent under the
+// rate (d) is one more, below them all: each a count of packets. A path that
+// loses at random loses the same share at every one of them. The question is
+// whether the top two rounds lost more than d, or than the rounds before
+// them, can be a sample of (moreThan).
+//
+// They did: the start was past the path's knee -- a limiter, or a queue it
+// filled -- and is over. The knee is held where its estimate came down to
+// (overrun): what a limiter's saved-up burst measures above that is not the
+// path's rate. Held, where a cycle can judge it: its round below the rate has
+// to carry what a judgement rests on (kneePackets). A knee no cycle can judge
+// stands where it was put, and what a start delivered is not what a path
+// passes when it is not overdriven.
+//
+// They did not: the path loses at random, and the start ended only because,
+// nothing made up for, what arrived grew by less than a quarter a round. It
+// begins again with the loss made up for, by the share of all that was
+// counted: d is a few dozen packets.
+func (b *Rate) againOnLine(d phaseFate) {
+	if b.mode != bbrDrain || b.mss <= 0 {
+		return
+	}
+	count := func(f phaseFate) (n, k int) {
+		return int((f.delivered+f.lost)/float64(b.mss) + 0.5), int(f.lost/float64(b.mss) + 0.5)
+	}
+	n, lost := count(d)
+	tn, tk := count(b.topFate)
+	en, ek := count(phaseFate{b.startFate.delivered - b.topFate.delivered, b.startFate.lost - b.topFate.lost})
+	switch {
+	case moreThan(tn, tk, n, lost) < LossAlarm || moreThan(tn, tk, en, ek) < LossAlarm:
+		if v := b.bw.get(); v > 0 && b.bdpGain(probeBWGains[1]) >= kneePackets*b.mss {
+			b.setKnee(v)
+		}
+	case lost > 0: // nothing lost below the rate is nothing to make up for
+		b.lossDown = float64(tk+ek+lost) / float64(tn+en+n)
+		b.filled, b.fullBw, b.fullBwRounds, b.lossRounds, b.inflatedRound = false, 0, 0, 0, 0
+		b.enterStartup()
+	}
 }
 
 // lossFactor is how much more than the estimated rate to send so that the
@@ -543,14 +697,14 @@ func (b *bbr) overrun() {
 // estimate it was sent at, and the estimate, the best of the last rounds,
 // follows it down round by round.) A path that delivers nothing has nothing
 // to be made up to.
-func (b *bbr) lossFactor() float64 {
+func (b *Rate) lossFactor() float64 {
 	if b.fateRuns < 1 || b.congested || b.lossDown >= 1 {
 		return 1
 	}
 	return 1 / (1 - b.lossDown)
 }
 
-func (b *bbr) checkFullPipe(rs rateSample) {
+func (b *Rate) checkFullPipe(rs rateSample) {
 	if b.filled || b.hold || rs.appLimited {
 		return
 	}
@@ -571,7 +725,7 @@ func (b *bbr) checkFullPipe(rs rateSample) {
 	}
 }
 
-func (b *bbr) enterProbeBW(now time.Time) {
+func (b *Rate) enterProbeBW(now time.Time) {
 	b.mode, b.cwndGain = bbrProbeBW, 2
 	b.cycleIdx = 2 + b.rng.Intn(6) // start anywhere but the probe and the drain after it
 	b.beginCycle(false)
@@ -579,7 +733,7 @@ func (b *bbr) enterProbeBW(now time.Time) {
 	b.cycleAt = now
 }
 
-func (b *bbr) advanceCycle(now time.Time, inflight int) {
+func (b *Rate) advanceCycle(now time.Time, inflight int) {
 	elapsed := now.Sub(b.cycleAt) > b.minRTT
 	switch b.pacingGain {
 	case 1.25:
@@ -604,6 +758,9 @@ func (b *bbr) advanceCycle(now time.Time, inflight int) {
 		b.beginCycle(true)
 	case 2:
 		b.judgeCycle(b.cyc[(b.cycles-1)%4])
+		if !b.skip {
+			b.queues, b.qProbe = b.qProbe > b.keep(), 0
+		}
 	}
 	b.pacingGain = probeBWGains[b.cycleIdx]
 	if b.skip && b.cycleIdx < 2 {
@@ -612,9 +769,9 @@ func (b *bbr) advanceCycle(now time.Time, inflight int) {
 	b.cycleAt = now
 }
 
-func (b *bbr) bdp() int { return b.bdpGain(1) }
+func (b *Rate) bdp() int { return b.bdpGain(1) }
 
-func (b *bbr) bdpGain(g float64) int {
+func (b *Rate) bdpGain(g float64) int {
 	bw := b.bw.get()
 	if bw == 0 || b.minRTT == 0 {
 		return b.initCwnd
@@ -623,7 +780,7 @@ func (b *bbr) bdpGain(g float64) int {
 }
 
 // cwnd is how many bytes may be in flight.
-func (b *bbr) cwnd() int {
+func (b *Rate) cwnd() int {
 	if b.mode == bbrProbeRTT {
 		// Half the path's worth, as BBRv2 does: enough to drain the queue so the
 		// minimum shows, without the near-stop of a window of four packets.
@@ -649,13 +806,50 @@ func (b *bbr) cwnd() int {
 	return w
 }
 
+// keep is the queue the path is to hold on the way out while the rate
+// cruises: what the sender leaves between its sends while it has something
+// to send, as a round trip's timeout covers the round trips (RFC 6298's
+// smoothing; twice the deviation, not four times, as a gap a little longer
+// than covered costs the path a moment, not a timeout). With none, the path
+// waits for the sender at every such gap: the estimate is the path's own
+// rate, measured by when the packets arrived, and at it nothing is left
+// over to wait in a queue. Not the longest gap: one thread's late wake would
+// have the queue stand a pause's length for many rounds.
+func (b *Rate) keep() time.Duration { return b.gapMean + 2*b.gapDev }
+
+// Gap tells the rate how long the sender went without sending while it had
+// something to send.
+func (b *Rate) Gap(d time.Duration) {
+	if b.gapMean == 0 {
+		b.gapMean, b.gapDev = d, d/2
+		return
+	}
+	b.gapDev += ((b.gapMean - d).Abs() - b.gapDev) / 4
+	b.gapMean += (d - b.gapMean) / 8
+}
+
+// gain is the pacing gain as it stands. Cruising, the rate is raised until
+// the queue on the way out, at its shortest in the last round, is keep:
+// within a round, keep's worth over a round trip more. Only where the path
+// queues what is sent above its rate, as the last probe showed, and has no
+// knee: a limiter that queues nothing drops the extra, and there nothing is
+// kept but loss. (Raised regardless, a stream behind a limiter of 95 Mbit/s
+// lost 6 % of what it sent where it lost under 2 %.)
+func (b *Rate) gain() float64 {
+	g := b.pacingGain
+	if b.mode == bbrProbeBW && g == 1 && b.minRTT > 0 && b.queues && b.knee == 0 {
+		g += min(max(float64(b.keep()-b.qLast)/float64(b.minRTT), 0), probeBWGains[0]-1)
+	}
+	return g
+}
+
 // pacingRate is bytes per second; srtt is used until the path's rate is known.
 // It never falls below the smallest window per round trip: an estimate gone
 // wrong (too low) is then still corrected by what the next round delivers,
 // where pacing at it would starve the samples that could correct it.
-func (b *bbr) pacingRate(srtt time.Duration) float64 {
+func (b *Rate) pacingRate(srtt time.Duration) float64 {
 	if srtt <= 0 {
-		srtt = 100 * time.Millisecond
+		srtt = InitialRTT
 	}
 	floor := float64(minCwndPackets*b.mss) / srtt.Seconds()
 	initial := b.pacingGain * float64(b.initCwnd) / srtt.Seconds()
@@ -668,7 +862,7 @@ func (b *bbr) pacingRate(srtt time.Duration) float64 {
 			// path -- waited behind it and was dropped.
 			floor = max(floor, initial)
 		}
-		return max(b.pacingGain*bw*b.lossFactor(), floor)
+		return max(b.gain()*bw*b.lossFactor(), floor)
 	}
 	return max(initial, floor)
 }

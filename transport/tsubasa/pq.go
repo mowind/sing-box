@@ -6,6 +6,7 @@ import (
 	mrand "math/rand/v2"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/sagernet/sing-box/transport/tsubasa/fec"
 )
@@ -163,10 +164,32 @@ func (p *pqState) flight() int {
 	return 2*p.out.n + mrand.IntN(pqExtra/2+1)
 }
 
-func (l *Link) SetLossless() {
+// SetLossless says that the wire under the link is a stream, which loses
+// nothing and waits twice as long each time to send again what it must: a
+// question is waited on so too, never longer than most. Call it before the
+// link is used.
+func (l *Link) SetLossless(most time.Duration) {
 	if l.pq != nil {
 		l.pq.lossless = true
 	}
+	l.ps.lossless, l.ps.waitMost = true, most
+}
+
+// Lateness is, of a stream's reports whose round trip was sampled, how many
+// came later than an answer's time: what the next session over the same way
+// starts from (SeedLateness).
+func (l *Link) Lateness() (late, answers uint64) {
+	l.ps.mu.Lock()
+	defer l.ps.mu.Unlock()
+	return l.ps.send[0].late, l.ps.send[0].answers
+}
+
+// SeedLateness has the link start from what an earlier session over the same
+// way counted. Call it before the link is used.
+func (l *Link) SeedLateness(late, answers uint64) {
+	l.ps.mu.Lock()
+	l.ps.send[0].late, l.ps.send[0].answers = late, answers
+	l.ps.mu.Unlock()
 }
 
 func (l *Link) PQInitiate() ([][]byte, error) {

@@ -20,8 +20,8 @@ func newTestRStreamPair(t *testing.T) (cli, srv *rstream.Conn) {
 	t.Helper()
 	var mu sync.Mutex
 	var cRef, sRef *rstream.Conn
-	sendTo := func(target **rstream.Conn) func([]byte) error {
-		return func(p []byte) error {
+	sendTo := func(target **rstream.Conn) func([]byte, bool) error {
+		return func(p []byte, _ bool) error {
 			cp := append([]byte(nil), p...)
 			go func() {
 				mu.Lock()
@@ -35,16 +35,14 @@ func newTestRStreamPair(t *testing.T) (cli, srv *rstream.Conn) {
 		}
 	}
 	cli = rstream.New(rstream.Config{
-		Client:     true,
-		Send:       sendTo(&sRef),
-		MaxPacket:  func() int { return 1200 },
-		InitialRTT: 10 * time.Millisecond,
+		Client:    true,
+		Send:      sendTo(&sRef),
+		MaxPacket: func() int { return 1200 },
 	})
 	srv = rstream.New(rstream.Config{
-		Client:     false,
-		Send:       sendTo(&cRef),
-		MaxPacket:  func() int { return 1200 },
-		InitialRTT: 10 * time.Millisecond,
+		Client:    false,
+		Send:      sendTo(&cRef),
+		MaxPacket: func() int { return 1200 },
 	})
 	mu.Lock()
 	cRef = cli

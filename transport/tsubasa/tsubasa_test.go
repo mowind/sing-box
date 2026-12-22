@@ -496,16 +496,22 @@ func TestLinkPQAndReorderAndStreamConn(t *testing.T) {
 	// ReorderBuffer out-of-order + hold timeout flush.
 	rb := NewReorderBuffer(0, 64, 15*time.Millisecond)
 	now := time.Now()
-	if out := rb.Push(1, []byte("b"), now); len(out) != 0 {
+	var out []string
+	collect := func(p []byte) { out = append(out, string(p)) }
+	rb.Push(1, []byte("b"), now, collect)
+	if len(out) != 0 {
 		t.Fatalf("expected buffering on seq 1, got %d", len(out))
 	}
-	if out := rb.Push(0, []byte("a"), now); len(out) != 2 {
-		t.Fatalf("expected 2 flushed after seq 0 arrived, got %d", len(out))
+	rb.Push(0, []byte("a"), now, collect)
+	if len(out) != 2 || out[0] != "a" || out[1] != "b" {
+		t.Fatalf("expected a,b flushed after seq 0 arrived, got %v", out)
 	}
-	if out := rb.Push(3, []byte("d"), now); len(out) != 0 {
+	rb.Push(3, []byte("d"), now, collect)
+	if len(out) != 2 {
 		t.Fatal("expected hold on gap at seq 2")
 	}
-	if out := rb.Flush(now.Add(20 * time.Millisecond)); len(out) != 1 || string(out[0]) != "d" {
+	rb.Release(now.Add(20*time.Millisecond), collect)
+	if len(out) != 3 || out[2] != "d" {
 		t.Fatalf("expected hold flush to deliver 'd', got %v", out)
 	}
 
@@ -816,7 +822,13 @@ func TestEncodeStreamIntoAndParallelDecodeOnInto(t *testing.T) {
 					mu.Unlock()
 				})
 				rxBuf = nextBuf
-				if err != nil || len(evs) != 0 {
+				unexpected := false
+				for _, ev := range evs {
+					if ev.Type != EventAnswer {
+						unexpected = true
+					}
+				}
+				if err != nil || unexpected {
 					t.Errorf("DecodeOnInto(%d): evs=%v err=%v", i, evs, err)
 					return
 				}
@@ -1363,42 +1375,55 @@ func TestClientDrainMaxLinger(t *testing.T) {
 }
 
 func TestAutoWireStateMachine(t *testing.T) {
-	now := time.Unix(1_000_000, 0)
-
-	// Idle link (no recent TX) must not trigger scrubbing even with long silence.
-	aw := newAutoWire(0.15, 4*time.Second, 3*time.Second)
-	if act := aw.step(now, 0, false, 10*time.Second, 10*time.Second, false); act != wireActNone {
-		t.Fatalf("idle link triggered action %v", act)
+	// A carrying, lossy UDP wire goes on trial once it has been counted for
+	// autoTicks ticks and its wait is over.
+	aw := newAutoWire()
+	if aw.phase != autoSteady || aw.fake {
+		t.Fatalf("unexpected initial state phase=%v fake=%v", aw.phase, aw.fake)
+	}
+	if act := aw.step(autoIn{bytes: 1000}); act != actNone {
+		t.Fatalf("first tick acted %v", act)
+	}
+	var act autoAct
+	for i := uint64(2); i <= autoFirst; i++ {
+		act = aw.step(autoIn{bytes: i * 1000, lossy: true})
+	}
+	if act != actStartProbe || aw.phase != autoProbing {
+		t.Fatalf("expected actStartProbe, got act=%v phase=%v", act, aw.phase)
+	}
+	// The probe succeeds: the session moves to fake-TCP for a trial.
+	if act = aw.step(autoIn{bytes: 6000, probeUp: true}); act != actToFakeTCP || aw.phase != autoTrial || !aw.fake {
+		t.Fatalf("expected actToFakeTCP, got act=%v phase=%v fake=%v", act, aw.phase, aw.fake)
+	}
+	// The first tick on the new wire is fresh and not counted.
+	if act = aw.step(autoIn{bytes: 16000}); act != actNone {
+		t.Fatalf("expected fresh trial tick to act none, got %v", act)
+	}
+	// Four ticks clearly better than the UDP span (1000..5000) win the trial.
+	for i := uint64(2); i <= autoTicks+1; i++ {
+		act = aw.step(autoIn{bytes: 6000 + i*10000})
+	}
+	if act != actToUDP || aw.phase != autoConfirm || aw.fake {
+		t.Fatalf("expected actToUDP on won trial, got act=%v phase=%v fake=%v", act, aw.phase, aw.fake)
+	}
+	// Back on UDP: fresh tick, then autoBack ticks worse than the trial.
+	if act = aw.step(autoIn{bytes: 66000}); act != actNone {
+		t.Fatalf("expected fresh confirm tick to act none, got %v", act)
+	}
+	if act = aw.step(autoIn{bytes: 67000}); act != actNone {
+		t.Fatalf("expected first worse confirm tick to wait, got %v", act)
+	}
+	if act = aw.step(autoIn{bytes: 68000}); act != actToFakeTCP || aw.phase != autoSteady || !aw.fake {
+		t.Fatalf("expected actToFakeTCP after confirm, got act=%v phase=%v fake=%v", act, aw.phase, aw.fake)
 	}
 
-	// Active TX with inbound silence triggers probe.
-	if act := aw.step(now, 0, false, 4*time.Second, time.Second, false); act != wireActStartProbe || aw.st != wireProbing {
-		t.Fatalf("expected wireActStartProbe, got act=%v state=%v", act, aw.st)
+	// Silence starts a probe; answers coming back stop it and stay on UDP.
+	aw2 := newAutoWire()
+	if act = aw2.step(autoIn{silent: true}); act != actStartProbe || aw2.phase != autoProbing {
+		t.Fatalf("expected actStartProbe on silence, got act=%v phase=%v", act, aw2.phase)
 	}
-	// UDP recovers before probe lands -> stop probe, back to UDP.
-	if act := aw.step(now.Add(time.Second), 0, false, 50*time.Millisecond, 50*time.Millisecond, false); act != wireActStopProbe || aw.st != wireUDP {
-		t.Fatalf("expected wireActStopProbe on recovery, got act=%v state=%v", act, aw.st)
-	}
-
-	// High loss triggers probe, and probeUp switches to fallback.
-	if act := aw.step(now.Add(2*time.Second), 0.20, true, 0, 0, false); act != wireActStartProbe {
-		t.Fatalf("expected wireActStartProbe on loss, got %v", act)
-	}
-	if act := aw.step(now.Add(3*time.Second), 0.20, true, 0, 0, true); act != wireActSwitchFallback || aw.st != wireFallback {
-		t.Fatalf("expected wireActSwitchFallback, got act=%v state=%v", act, aw.st)
-	}
-	// Subsequent steps in wireFallback do nothing.
-	if act := aw.step(now.Add(4*time.Second), 0.50, true, 10*time.Second, 0, false); act != wireActNone {
-		t.Fatalf("expected wireActNone in wireFallback, got %v", act)
-	}
-
-	// Probe timeout returns to UDP so future retries remain possible.
-	aw2 := newAutoWire(0.15, 4*time.Second, 3*time.Second)
-	if act := aw2.step(now, 0.25, true, 0, 0, false); act != wireActStartProbe {
-		t.Fatalf("expected wireActStartProbe, got %v", act)
-	}
-	if act := aw2.step(now.Add(3*time.Second), 0.25, true, 0, 0, false); act != wireActStopProbe || aw2.st != wireUDP {
-		t.Fatalf("expected wireActStopProbe on timeout, got act=%v state=%v", act, aw2.st)
+	if act = aw2.step(autoIn{silent: false, bytes: 100}); act != actStopProbe || aw2.phase != autoSteady || aw2.fake {
+		t.Fatalf("expected actStopProbe on recovery, got act=%v phase=%v fake=%v", act, aw2.phase, aw2.fake)
 	}
 }
 
@@ -1436,7 +1461,6 @@ func TestClientAutoRuntimeUDPDegradationAndRecovery(t *testing.T) {
 		PSK:       psk,
 		DisablePQ: true,
 		Streams:   true,
-		Failover:  10 * time.Second,
 		Logger:    logger.NOP(),
 	}
 	srv, err := NewServer(ServerOptions{
@@ -1496,8 +1520,6 @@ func TestClientAutoRuntimeUDPDegradationAndRecovery(t *testing.T) {
 	cli.autoUDPProbeMin = 150 * time.Millisecond
 	cli.autoUDPProbeMax = 300 * time.Millisecond
 	cli.autoUDPRetryCooldown = 200 * time.Millisecond
-	cli.autoWireSilentTrigger = 250 * time.Millisecond
-	cli.autoWireProbeWait = time.Second
 	t.Cleanup(func() { _ = cli.Close() })
 	cli.Start()
 
@@ -1512,13 +1534,13 @@ func TestClientAutoRuntimeUDPDegradationAndRecovery(t *testing.T) {
 
 	// Simulate silent UDP blackhole while keepalives keep TX fresh.
 	dropUDP.Store(true)
-	waitUntil(t, 5*time.Second, "runtime autoWire fallback to tcp-fallback", func() bool {
+	waitUntil(t, 20*time.Second, "runtime autoWire fallback to tcp-fallback", func() bool {
 		return cli.Ready() && cli.ActiveTransport() == "tcp-fallback"
 	})
 
 	// Restore UDP and verify background probe promotes back to udp.
 	dropUDP.Store(false)
-	waitUntil(t, 5*time.Second, "promotion back to udp", func() bool {
+	waitUntil(t, 10*time.Second, "promotion back to udp", func() bool {
 		return cli.Ready() && cli.ActiveTransport() == "udp"
 	})
 }
@@ -1593,37 +1615,27 @@ func TestProbeUDPAndTCP(t *testing.T) {
 }
 
 func TestAutoWireStalledTXAndRecovery(t *testing.T) {
-	aw := newAutoWire(0, 0, 0)
-	if aw.probeWait != 8*time.Second {
-		t.Fatalf("expected default probeWait 8s, got %v", aw.probeWait)
+	aw := newAutoWire()
+	if aw.wait != autoFirst {
+		t.Fatalf("expected initial wait %d, got %d", autoFirst, aw.wait)
 	}
-	now := time.Now()
-	if act := aw.step(now, 0, false, 5*time.Second, time.Second, false); act != wireActStartProbe {
-		t.Fatalf("expected wireActStartProbe, got %v", act)
+	if act := aw.step(autoIn{silent: true}); act != actStartProbe {
+		t.Fatalf("expected actStartProbe, got %v", act)
 	}
-	// Application stalls TX after entering probing, while RX remains silent.
-	// Must keep probing instead of falsely stopping probe.
-	if act := aw.step(now.Add(2*time.Second), 0, false, 6*time.Second, 5*time.Second, false); act != wireActNone {
-		t.Fatalf("expected wireActNone while TX stalled and RX still silent, got %v", act)
+	// Silence persists: the first probing tick waits, the second gives up.
+	if act := aw.step(autoIn{silent: true, bytes: 100}); act != actNone {
+		t.Fatalf("expected actNone while probing, got %v", act)
 	}
-	// Probe succeeds even though TX is stalled.
-	if act := aw.step(now.Add(3*time.Second), 0, false, 7*time.Second, 6*time.Second, true); act != wireActSwitchFallback {
-		t.Fatalf("expected wireActSwitchFallback, got %v", act)
+	if act := aw.step(autoIn{silent: true, bytes: 200}); act != actStopProbe || aw.phase != autoSteady {
+		t.Fatalf("expected actStopProbe on probe timeout, got act=%v phase=%v", act, aw.phase)
 	}
-	if aw.st != wireFallback {
-		t.Fatalf("expected wireFallback state, got %v", aw.st)
+	// Answers coming back before the probe timeout also stop it.
+	aw2 := newAutoWire()
+	if act := aw2.step(autoIn{silent: true}); act != actStartProbe {
+		t.Fatalf("expected actStartProbe, got %v", act)
 	}
-
-	// Verify actual UDP RX recovery cancels probing cleanly.
-	aw2 := newAutoWire(0, 0, 0)
-	if act := aw2.step(now, 0.25, true, 5*time.Second, time.Second, false); act != wireActStartProbe {
-		t.Fatalf("expected wireActStartProbe, got %v", act)
-	}
-	if act := aw2.step(now.Add(time.Second), 0.01, true, 50*time.Millisecond, 50*time.Millisecond, false); act != wireActStopProbe {
-		t.Fatalf("expected wireActStopProbe on real UDP recovery, got %v", act)
-	}
-	if aw2.st != wireUDP {
-		t.Fatalf("expected return to wireUDP, got %v", aw2.st)
+	if act := aw2.step(autoIn{silent: false, bytes: 100}); act != actStopProbe || aw2.phase != autoSteady {
+		t.Fatalf("expected actStopProbe on recovery, got act=%v phase=%v", act, aw2.phase)
 	}
 }
 

@@ -17,10 +17,6 @@ var (
 	handshakeRetry   = 250 * time.Millisecond
 )
 
-// oldStreamsNoted remembers servers that take the rc.2 streams, so the warning
-// is said once for each.
-var oldStreamsNoted sync.Map
-
 func countNil(errs []error) int {
 	n := 0
 	for _, err := range errs {
@@ -172,22 +168,23 @@ func dialHandshakeWith(ctx context.Context, d N.Dialer, server M.Socksaddr, cfg 
 	if err != nil {
 		return fail(err)
 	}
-	l.SetHandshakeRTT(rtt)
 	var pqRTT time.Duration
 	if l.PQPending() {
 		answered := time.Now()
 		if err := runPQWire(ctx, tun, l); err != nil {
 			return fail(err)
 		}
-		pqRTT = time.Since(answered)
+		if l.sess.Upgraded() {
+			pqRTT = time.Since(answered)
+			if rtt == 0 || pqRTT < rtt {
+				rtt = pqRTT
+			}
+		}
 	}
+	l.SetHandshakeRTT(rtt)
+	l.WantReports(cfg.ackEvery())
 	if !stopCancel() {
 		return fail(ctx.Err())
-	}
-	if l.PeerAnnounced(CapOldStream) && !l.Has(CapStream) {
-		if _, said := oldStreamsNoted.LoadOrStore(server.String(), true); !said && cfg.Logger != nil {
-			cfg.Logger.Warn("tsubasa: the server at ", server, " takes the streams of 1.0.0-rc.2 to rc.2.5, which this build does not read: nothing goes as a stream, and what would goes as packets, until both ends are 1.0.0-rc.3 or later")
-		}
 	}
 	_ = tun.SetReadDeadline(time.Time{})
 	if n := cfg.paths(); n > 1 {
@@ -385,49 +382,71 @@ func (c *Client) arrival(l, old *Link, sameServer bool) []byte {
 	return l.KeepaliveInPlaceOf(old)
 }
 
-// handshake replaces the active UDP session with a fresh one. It is called with
-// hsMu held by reconnect, or straight by a test.
-func (c *Client) handshake() error {
-	server := c.currentServer()
+// dialed is one session dialed to a server, ready to be installed.
+type dialed struct {
+	idx       int
+	server    M.Socksaddr
+	fakeTCP   bool
+	tun       wireConn
+	link      *Link
+	took      time.Duration
+	triedPort uint16
+	err       error
+}
+
+// dialServer dials a session to the server at idx without touching the active
+// session; install puts it in place.
+func (c *Client) dialServer(idx int) dialed {
+	if idx < 0 || idx >= len(c.servers) {
+		return dialed{idx: idx, err: errors.New("tsubasa: no such server")}
+	}
+	server := c.servers[idx]
 	curFakeTCP := c.currentWireFakeTCP()
 	ctx := c.ctx
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	start := time.Now()
 	tun, l, triedPort, err := c.dialDatagramHandshakeWith(ctx, server, curFakeTCP)
-	if err != nil {
-		return err
+	if err != nil && c.logger != nil {
+		c.logger.Debug("tsubasa: handshake with server ", server, ": ", err)
 	}
+	return dialed{
+		idx:       idx,
+		server:    server,
+		fakeTCP:   curFakeTCP,
+		tun:       tun,
+		link:      l,
+		took:      time.Since(start),
+		triedPort: triedPort,
+		err:       err,
+	}
+}
+
+// install makes d the active UDP session, carrying over what the old one had
+// learned and draining it until its traffic goes quiet.
+func (c *Client) install(d dialed) {
+	server := d.server
+	curFakeTCP := d.fakeTCP
+	tun, l := d.tun, d.link
 	target := server
-	target.Port = triedPort
+	target.Port = d.triedPort
 	now := time.Now()
-	c.mu.Lock()
-	old, oldLink := c.tun, c.udpLink
-	sameServer := c.sessionOf == server.String()
-	haveCalib, calWin, calMaxW, calFakeTCP := c.haveCalib, c.calWin, c.calMaxWire, c.calFakeTCP
-	c.mu.Unlock()
 	if c.diag != nil {
 		c.diag.NewSession()
-		l.SetDiag(c.diag)
-	}
-	if old != nil && oldLink != nil && sameServer {
-		l.InheritFEC(oldLink)
-	}
-	if haveCalib {
-		calW := calibratedMaxWire(calMaxW, calFakeTCP, curFakeTCP)
-		if err := l.SetWindow(calWin, calW); err != nil {
-			c.logf("replay shape: %v", err)
-		} else if _, err := tun.Write(l.EncodeShapeCfg(calWin, calW)); err != nil {
-			c.logf("replay shapecfg: %v", err)
-		}
-	}
-	if old != nil && oldLink != nil {
-		_, _ = tun.Write(c.arrival(l, oldLink, sameServer))
 	}
 	c.mu.Lock()
 	c.udpMu.Lock()
+	old, oldLink := c.tun, c.udpLink
+	sameServer := c.sessionOf == server.String()
+	haveCalib, calWin, calMaxW, calFakeTCP := c.haveCalib, c.calWin, c.calMaxWire, c.calFakeTCP
+	c.serverIdx.Store(int32(d.idx))
+	if c.madeIn == nil {
+		c.madeIn = make(map[int]time.Duration)
+	}
+	c.madeIn[d.idx] = d.took
 	if server.IsIP() || c.cfg.ServerPortRange.IsSet() {
-		c.began = triedPort
+		c.began = d.triedPort
 	}
 	c.sessionOf = server.String()
 	c.tun = tun
@@ -442,6 +461,28 @@ func (c *Client) handshake() error {
 	c.mu.Unlock()
 	c.udpLastRX.Store(now.UnixNano())
 	c.udpHandshakeRTT.Store(int64(l.HandshakeRTT()))
+	if old != nil && oldLink != nil && sameServer {
+		l.InheritFEC(oldLink)
+		l.InheritRate(oldLink)
+	}
+	if len(c.cfg.Inner) > 0 {
+		l.SayAddrs(c.cfg.Inner)
+	}
+	if old == nil {
+		for _, w := range l.Tell() {
+			_, _ = tun.Write(w)
+		}
+	} else if oldLink != nil {
+		_, _ = tun.Write(c.arrival(l, oldLink, sameServer))
+	}
+	if haveCalib {
+		calW := calibratedMaxWire(calMaxW, calFakeTCP, curFakeTCP)
+		if err := l.SetWindow(calWin, calW); err != nil {
+			c.logf("replay shape: %v", err)
+		} else {
+			tellTo(tun, l.EncodeShapeCfg(calWin, calW))
+		}
+	}
 	if old != nil && oldLink != nil {
 		_ = old.SetReadDeadline(time.Now())
 		go c.drainOld(old, oldLink)
@@ -455,7 +496,172 @@ func (c *Client) handshake() error {
 		c.mu.Unlock()
 	}
 	c.streamsAfterHandshake()
+}
+
+// handshake replaces the active UDP session with a fresh one. It is called with
+// hsMu held by reconnect, or straight by a test.
+func (c *Client) handshake() error {
+	idx := int(c.serverIdx.Load()) % len(c.servers)
+	if idx < 0 {
+		idx = 0
+	}
+	d := c.dialServer(idx)
+	if d.err != nil {
+		return d.err
+	}
+	c.install(d)
 	return nil
+}
+
+// failoverLoop watches for a silent session and asks for a new one; while
+// nothing is wrong it keeps retelling what the link has to declare.
+func (c *Client) failoverLoop(ctx context.Context) {
+	if len(c.servers) == 0 {
+		return
+	}
+	t := time.NewTicker(time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			if tun, l := c.currentTun(); tun != nil && l != nil {
+				for _, w := range l.Tell() {
+					_, _ = tun.Write(w)
+				}
+			}
+		case l := <-c.silence:
+			_, cur := c.currentTun()
+			if l == nil || l != cur || !l.Silent() {
+				continue
+			}
+			c.mu.Lock()
+			tx := c.lastTX
+			c.mu.Unlock()
+			asked, active := 0, false
+			for _, st := range l.Paths() {
+				asked = max(asked, st.Asked)
+				active = active || !tx.IsZero() && time.Since(tx) < st.Unanswered
+			}
+			idx := int(c.serverIdx.Load()) % len(c.servers)
+			if idx < 0 {
+				idx = 0
+			}
+			next := -1
+			if len(c.servers) > 1 && active {
+				next = (idx + 1) % len(c.servers)
+			}
+			if c.logger != nil {
+				c.logger.Info("tsubasa: path ", c.servers[idx], " silent: ", asked, " questions unanswered on every path, reconnecting")
+			}
+			c.answerSilence(l, next)
+		}
+	}
+}
+
+// answerSilence dials the same server, and the next one too while the
+// application is sending into the silence, and installs whichever answers.
+func (c *Client) answerSilence(l *Link, next int) {
+	c.hsMu.Lock()
+	defer c.hsMu.Unlock()
+	c.mu.Lock()
+	fresh := time.Since(c.lastHS) < 1500*time.Millisecond
+	c.udpMu.Lock()
+	cur := c.udpLink
+	tun := c.tun
+	c.udpMu.Unlock()
+	idx := int(c.serverIdx.Load()) % len(c.servers)
+	if idx < 0 {
+		idx = 0
+	}
+	took := c.madeIn[idx]
+	c.mu.Unlock()
+	if fresh || cur != l || tun == nil || len(c.servers) == 0 {
+		return
+	}
+	by := time.Now().Add(took + l.AnswerTime())
+	got := make(chan dialed, 2)
+	pending := 1
+	go func() { got <- c.dialServer(idx) }()
+	if next >= 0 && next < len(c.servers) && next != idx {
+		pending++
+		go func() { got <- c.dialServer(next) }()
+	}
+	var mine, theirs *dialed
+	var grace <-chan time.Time
+	var take *dialed
+	for take == nil && pending > 0 {
+		select {
+		case d := <-got:
+			pending--
+			dd := d
+			if d.idx == idx {
+				mine = &dd
+			} else {
+				theirs = &dd
+			}
+		case <-grace:
+			take = theirs
+			continue
+		}
+		switch {
+		case mine != nil && mine.err == nil:
+			take = mine
+		case theirs != nil && theirs.err == nil && mine != nil:
+			take = theirs
+		case theirs != nil && theirs.err == nil && grace == nil:
+			grace = time.After(time.Until(by))
+		}
+	}
+	if left := pending; left > 0 {
+		go func() {
+			for i := 0; i < left; i++ {
+				if d := <-got; d.err == nil && d.tun != nil {
+					_ = d.tun.Close()
+				}
+			}
+		}()
+	}
+	for _, d := range []*dialed{mine, theirs} {
+		if d != nil && d != take && d.err == nil && d.tun != nil {
+			_ = d.tun.Close()
+		}
+	}
+	if take == nil || take.err != nil || take.tun == nil {
+		return
+	}
+	if c.answeredAgain(l, tun) {
+		_ = take.tun.Close()
+		if c.logger != nil {
+			c.logger.Info("tsubasa: path answered again: the session goes on")
+		}
+		return
+	}
+	if take.idx != idx && c.logger != nil {
+		c.logger.Info("tsubasa: failing over to ", c.servers[take.idx], ": it answered and ", c.servers[idx], " did not")
+	}
+	c.install(*take)
+}
+
+// answeredAgain asks the old link whether it still answers, and says so if it
+// does: a path that came back before the new session was installed keeps the
+// session going.
+func (c *Client) answeredAgain(l *Link, tun wireConn) bool {
+	if !l.Silent() {
+		return true
+	}
+	for _, q := range l.Ask() {
+		_, _ = tun.Write(q)
+	}
+	end := time.Now().Add(l.AnswerTime())
+	for time.Now().Before(end) {
+		if !l.Silent() {
+			return true
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return !l.Silent()
 }
 
 // drainOld carries what is still in flight on a replaced session until it goes
@@ -565,11 +771,6 @@ func (c *Client) keepaliveLoop(ctx context.Context) {
 			return
 		case <-t.C:
 			t.Reset(jittered(c.keepalive))
-			c.mu.Lock()
-			if c.kaSentAt.IsZero() || c.rxCount != c.kaSentRX {
-				c.kaSentAt, c.kaSentRX = time.Now(), c.rxCount
-			}
-			c.mu.Unlock()
 			c.udpMu.Lock()
 			tun, l := c.udpWire, c.udpLink
 			c.udpMu.Unlock()
@@ -657,6 +858,9 @@ func (c *Client) Hops() []HopStatus {
 		c.tcpMu.Lock()
 		l = c.tcpLink
 		c.tcpMu.Unlock()
+	}
+	if l != nil && l.PeerAnnounced(crypto.CapHops) && l.AskHops() {
+		c.askedOnce.Do(func() { close(c.asked) })
 	}
 	var out []HopStatus
 	if l != nil && l.MinRTT() > 0 {

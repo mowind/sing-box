@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"time"
 
+	"github.com/sagernet/sing-box/transport/tsubasa/cc"
 	"github.com/sagernet/sing-box/transport/tsubasa/rstream"
 	M "github.com/sagernet/sing/common/metadata"
 )
@@ -15,7 +16,7 @@ type pathKey struct {
 }
 
 type pathMemory struct {
-	r  rstream.Resume
+	r  cc.Resume
 	at time.Time
 }
 
@@ -58,13 +59,13 @@ func peerIPOf(addr net.Addr) netip.Addr {
 	return sa.Addr.Unmap()
 }
 
-func (s *Server) recallPath(key *serverKey, a netip.Addr, now time.Time) (*rstream.Resume, int) {
+func (s *Server) recallPath(key *serverKey, a netip.Addr, now time.Time) (*cc.Resume, int) {
 	s.streamMu.Lock()
 	defer s.streamMu.Unlock()
 	return s.recallPathLocked(key, a, now)
 }
 
-func (s *Server) recallPathLocked(key *serverKey, a netip.Addr, now time.Time) (*rstream.Resume, int) {
+func (s *Server) recallPathLocked(key *serverKey, a netip.Addr, now time.Time) (*cc.Resume, int) {
 	for i, k := range pathKeys(key, a) {
 		m, ok := s.pathMem[k]
 		if !ok || now.Sub(m.at) > pathMemoryLife {
@@ -102,7 +103,7 @@ func (s *Server) rememberPath(key *serverKey, a netip.Addr, st rstream.Stats, no
 			}
 		}
 		s.pathMem[k] = pathMemory{
-			r: rstream.Resume{
+			r: cc.Resume{
 				Bandwidth: st.Bandwidth,
 				MinRTT:    st.MinRTT,
 				Loss:      max(st.Loss, 0),

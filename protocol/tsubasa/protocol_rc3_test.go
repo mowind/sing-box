@@ -118,6 +118,42 @@ func TestBuildBaseConfigLookAndMaxRate(t *testing.T) {
 	require.ErrorContains(t, err, `rate "fast"`)
 }
 
+func TestBuildBaseConfigConnWindow(t *testing.T) {
+	logger := log.NewNOPFactory().Logger()
+	cfg, _, _, err := buildBaseConfig("client", option.TsubasaEndpointOptions{ConnWindow: "32M"}, logger)
+	require.NoError(t, err)
+	require.Equal(t, uint64(32<<20), cfg.ConnWindow)
+
+	cfg, _, _, err = buildBaseConfig("client", option.TsubasaEndpointOptions{}, logger)
+	require.NoError(t, err)
+	require.Equal(t, defaultConnWindow(), cfg.ConnWindow)
+
+	_, _, _, err = buildBaseConfig("client", option.TsubasaEndpointOptions{ConnWindow: "128K"}, logger)
+	require.ErrorContains(t, err, "client: conn_window: ")
+	require.ErrorContains(t, err, `"128k": 256K at the least`)
+
+	_, _, _, err = buildBaseConfig("client", option.TsubasaEndpointOptions{ConnWindow: "1T"}, logger)
+	require.ErrorContains(t, err, "client: conn_window: ")
+}
+
+func TestBuildBaseConfigReorderDepth(t *testing.T) {
+	logger := log.NewNOPFactory().Logger()
+	for _, depth := range []int{0, 1 << 16} {
+		_, _, _, err := buildBaseConfig("client", option.TsubasaEndpointOptions{
+			Reorder: &option.TsubasaReorderOptions{Depth: depth},
+		}, logger)
+		require.NoError(t, err, depth)
+	}
+	_, _, _, err := buildBaseConfig("client", option.TsubasaEndpointOptions{
+		Reorder: &option.TsubasaReorderOptions{Depth: -1},
+	}, logger)
+	require.ErrorContains(t, err, "reorder depth -1 out of range 0..65536")
+	_, _, _, err = buildBaseConfig("client", option.TsubasaEndpointOptions{
+		Reorder: &option.TsubasaReorderOptions{Depth: 1<<16 + 1},
+	}, logger)
+	require.ErrorContains(t, err, "reorder depth 65537 out of range 0..65536")
+}
+
 func TestResolveViaAndCarryPSK(t *testing.T) {
 	key, err := resolveViaPSK("via-pass", "")
 	require.NoError(t, err)
@@ -449,6 +485,31 @@ func TestNewServerEndpointValidation(t *testing.T) {
 			},
 			wantErr: `tsubasa-server: carry_listen: look "tls" is for the TCP stream transport and for fake-TCP; over UDP the look is "quic"`,
 		},
+		{
+			name: "streams only user with address",
+			apply: func(o *option.TsubasaServerEndpointOptions) {
+				o.Users = []option.TsubasaServerUser{{
+					Name:        "alice",
+					Password:    "alice-pass",
+					Address:     badoption.Listable[netip.Prefix]{netip.MustParsePrefix("10.9.0.5/32")},
+					StreamsOnly: true,
+				}}
+			},
+			wantErr: "is served streams only and holds inner addresses",
+		},
+		{
+			name: "streams only user without streams",
+			apply: func(o *option.TsubasaServerEndpointOptions) {
+				tcpDisabled := false
+				o.Streams = &option.TsubasaStreamsOptions{TCP: &tcpDisabled}
+				o.Users = []option.TsubasaServerUser{{
+					Name:        "alice",
+					Password:    "alice-pass",
+					StreamsOnly: true,
+				}}
+			},
+			wantErr: "is served streams only, and the server takes no streams: it could do nothing",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -520,6 +581,7 @@ func TestOptionJSONTags(t *testing.T) {
 	}
 	check(option.TsubasaEndpointOptions{}, "MaxRate", "max_rate,omitempty")
 	check(option.TsubasaEndpointOptions{}, "Look", "look,omitempty")
+	check(option.TsubasaEndpointOptions{}, "ConnWindow", "conn_window,omitempty")
 	check(option.TsubasaClientEndpointOptions{}, "LookName", "look_name,omitempty")
 	check(option.TsubasaClientEndpointOptions{}, "Hop", "hop,omitempty")
 	check(option.TsubasaClientEndpointOptions{}, "ServerPortRange", "server_port_range,omitempty")
@@ -531,4 +593,5 @@ func TestOptionJSONTags(t *testing.T) {
 	check(option.TsubasaServerEndpointOptions{}, "CarryPSK", "carry_psk,omitempty")
 	check(option.TsubasaServerEndpointOptions{}, "ListenPortRange", "listen_port_range,omitempty")
 	check(option.TsubasaServerEndpointOptions{}, "ClientToClient", "client_to_client,omitempty")
+	check(option.TsubasaServerUser{}, "StreamsOnly", "streams_only,omitempty")
 }

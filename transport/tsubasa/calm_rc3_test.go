@@ -171,7 +171,7 @@ func TestFECAskRestsAndStirsOnRealLinks(t *testing.T) {
 	// Before anything has arrived nothing is counted: the peer keeps to the
 	// least, and the generation size is the configured one.
 	var rest calm
-	wire, r, _, symbols, k := f.ask(cli, &rest, 1, false)
+	wire, r, _, symbols, k := f.ask(cli, &rest)
 	if wire == nil || r != -1 || symbols != 0 || rest.level != 0 {
 		t.Fatalf("first ask on an empty session: r=%d symbols=%d level=%d", r, symbols, rest.level)
 	}
@@ -184,7 +184,7 @@ func TestFECAskRestsAndStirsOnRealLinks(t *testing.T) {
 	if got != of || got < 61 {
 		t.Fatalf("after 80 clean datagrams arrived %d of %d", got, of)
 	}
-	wire, r, _, symbols, _ = f.ask(cli, &rest, 1, false)
+	wire, r, _, symbols, _ = f.ask(cli, &rest)
 	if wire == nil || r != 0 || rest.level != calmRest {
 		t.Fatalf("after enough clean packets: r=%d level=%d, want rest", r, rest.level)
 	}
@@ -201,7 +201,7 @@ func TestFECAskRestsAndStirsOnRealLinks(t *testing.T) {
 	if !f.stirred(cli, &rest) {
 		t.Fatal("a missing packet did not stir a path at rest")
 	}
-	wire, r, _, _, _ = f.ask(cli, &rest, 1, false)
+	wire, r, _, _, _ = f.ask(cli, &rest)
 	if wire == nil || r < 1 {
 		t.Fatalf("after the loss the peer was asked to send %d repairs, want at least 1", r)
 	}
@@ -217,12 +217,16 @@ func TestFECAskRestsAndStirsOnRealLinks(t *testing.T) {
 		if err != nil {
 			t.Fatalf("decode again: %v", err)
 		}
+		evs = withoutAnswer(evs)
+		if len(evs) != 1 || evs[0].Type != EventFecCfg {
+			t.Fatalf("again delivered %+v, want FECCFG redundancy %d loss %d ppm", evs, wantRedundancy, wantPPM)
+		}
 		// the loss travels as a Q16 fraction, so it comes back within a few ppm.
 		d := evs[0].LossPPM - wantPPM
 		if d < 0 {
 			d = -d
 		}
-		if len(evs) != 1 || evs[0].Type != EventFecCfg || evs[0].Redundancy != wantRedundancy || d > 10 {
+		if evs[0].Redundancy != wantRedundancy || d > 10 {
 			t.Fatalf("again delivered %+v, want FECCFG redundancy %d loss %d ppm", evs, wantRedundancy, wantPPM)
 		}
 		if srv.Resting() != wantRest {

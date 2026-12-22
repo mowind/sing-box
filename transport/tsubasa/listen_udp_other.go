@@ -4,6 +4,12 @@ package tsubasa
 
 import "net"
 
+// sharedBind: off Linux a server left open to every address has the one
+// socket, and answers from the address its routes choose.
+const sharedBind = false
+
+func letShare(*net.UDPConn) {}
+
 // setUDPBuffers enlarges a wire socket's send/receive buffers. Off Linux there is
 // no privileged override, so this is the largest the system will give (Windows
 // honours large UDP buffers without a low default cap). udpSocketBuffer and

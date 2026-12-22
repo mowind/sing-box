@@ -11,9 +11,8 @@ import (
 )
 
 const (
-	maxStreamMsg    = 0xFFFF
-	streamBeat      = 5 * time.Second
-	streamDeadBeats = 4
+	maxStreamMsg = 0xFFFF
+	streamBeat   = 5 * time.Second
 )
 
 // StreamConn wraps a stream net.Conn with 2-byte big-endian length-delimited messages.
@@ -89,69 +88,146 @@ func (s *StreamConn) RemoteAddr() net.Addr               { return s.c.RemoteAddr
 func (s *StreamConn) LocalAddr() net.Addr                { return s.c.LocalAddr() }
 func (s *StreamConn) Close() error                       { return s.c.Close() }
 
+// streamPulse is one stream session's voice, and its judgement of the other
+// end. It sends what is owed and has found nothing to ride -- the reports
+// the other end wants, the answer to what it asked or told -- and what the
+// link asks (Link.PathProbes): after a report owed is late, and again while
+// unanswered. A client that has sent nothing for a drawn beat asks whether
+// the stream is there. A server answers its client's question with one of
+// its own -- what it learns how late answers come by, sending little of its
+// own -- and asks once its client has said nothing for longer than a beat,
+// and when the hub doubts it. When what was asked goes unanswered
+// (Link.Silent) the session ends.
 type streamPulse struct {
-	every  time.Duration
-	lastRX atomic.Int64
-	armed  atomic.Bool
+	l      *Link
+	client bool
+	lastRX atomic.Int64  // unix nanoseconds of the latest authenticated message
+	say    chan struct{} // something to send now
+	asked  atomic.Bool   // the client asked whether the stream is there
+	doubts atomic.Bool   // the hub asks whether it is there (doubt)
 	wg     sync.WaitGroup
 }
 
-func startStreamPulse(every time.Duration, done <-chan struct{}, l *Link, sc *StreamConn, kill func(silent time.Duration)) *streamPulse {
-	mute := every < 0
-	if every <= 0 {
-		every = streamBeat
+// startStreamPulse runs the pulse until done closes; kill ends the session
+// (it must unblock a writer stuck on the dead stream). beat == 0 selects
+// streamBeat; client: this end keeps the path.
+func startStreamPulse(beat time.Duration, client bool, done <-chan struct{}, l *Link, sc *StreamConn, kill func()) *streamPulse {
+	if beat <= 0 {
+		beat = streamBeat
 	}
-	p := &streamPulse{every: every}
-	p.lastRX.Store(time.Now().UnixNano())
-	if !mute {
-		p.wg.Add(1)
-		go func() {
-			defer p.wg.Done()
-			t := time.NewTicker(every)
-			defer t.Stop()
-			for {
-				select {
-				case <-done:
-					return
-				case <-t.C:
-					if sc.WriteMsg(l.Keepalive()) != nil {
+	p := &streamPulse{l: l, client: client, say: make(chan struct{}, 1)}
+	began := time.Now()
+	p.lastRX.Store(began.UnixNano())
+	out := make(chan [][]byte, 16)
+	p.wg.Add(2)
+	go func() { // may block in a write to a dead stream; kill closes it
+		defer p.wg.Done()
+		for {
+			select {
+			case <-done:
+				return
+			case ws := <-out:
+				for _, w := range ws {
+					if sc.WriteMsg(w) != nil {
 						return
 					}
 				}
 			}
-		}()
-	}
-	p.wg.Add(1)
-	go func() {
+		}
+	}()
+	go func() { // never blocks, so a stuck writer cannot hide the silence
 		defer p.wg.Done()
-		t := time.NewTicker(every / 2)
+		keep := jittered(beat) // a drawn beat, not a fixed one
+		promise := time.Duration(float64(beat) * (1 + jitterSpread))
+		t := time.NewTimer(pathTick)
 		defer t.Stop()
 		for {
 			select {
 			case <-done:
 				return
-			case now := <-t.C:
-				if silent := now.Sub(time.Unix(0, p.lastRX.Load())); p.armed.Load() && silent > streamDeadBeats*every {
-					kill(silent)
-					return
+			case <-p.say:
+			case <-t.C:
+			}
+			now := time.Now()
+			sent := l.SentAt()
+			if sent.IsZero() {
+				sent = began
+			}
+			ws := append(l.Tell(), l.PathProbes()...)
+			if !l.Asking() {
+				heard := now.Sub(p.heardAt())
+				switch {
+				case client && now.Sub(sent) >= keep:
+					keep = jittered(beat)
+					ws = append(ws, l.Ask()...)
+				case p.asked.Swap(false):
+					ws = append(ws, l.Ask()...)
+				case !client && heard >= promise+l.AnswerTime():
+					ws = append(ws, l.Ask()...)
+				case p.doubts.Swap(false) && heard >= l.AnswerTime():
+					ws = append(ws, l.Ask()...)
 				}
 			}
+			if len(ws) > 0 {
+				select {
+				case out <- ws:
+				default: // the writer is stuck: what it was to ask goes unanswered all the same
+				}
+			}
+			if l.Silent() {
+				kill()
+				return
+			}
+			next := pathAckInterval
+			switch {
+			case l.Asking() || l.Due():
+				next = pathTick
+			case client:
+				next = min(next, max(keep-now.Sub(sent), pathTick))
+			}
+			t.Reset(next)
 		}
 	}()
 	return p
 }
 
+// heardAt is when the peer was last heard from.
+func (p *streamPulse) heardAt() time.Time { return time.Unix(0, p.lastRX.Load()) }
+
+// gone and doubt make the session a holder of its inner addresses
+// (tunHub.reclaim).
+func (p *streamPulse) gone() bool { return p.l.Silent() }
+
+func (p *streamPulse) doubt() {
+	p.doubts.Store(true)
+	p.tell()
+}
+
+// heard notes a message that decoded, and has what it asks for answered. Not
+// by the caller, which reads the stream: two ends that each wait on a write
+// before they read again wait for ever once both streams are full.
 func (p *streamPulse) heard(evs []Event) {
 	p.lastRX.Store(time.Now().UnixNano())
 	for _, ev := range evs {
-		if ev.Type == EventKeepalive {
-			p.armed.Store(true)
+		switch ev.Type {
+		case EventKeepalive:
+			if !p.client {
+				p.asked.Store(true)
+			}
+		case EventAnswer:
+			p.tell()
 		}
 	}
 }
 
-func (p *streamPulse) heardAt() time.Time {
-	return time.Unix(0, p.lastRX.Load())
+// tell has the pulse look at once at what the session has to say.
+func (p *streamPulse) tell() {
+	select {
+	case p.say <- struct{}{}:
+	default:
+	}
 }
 
+// wait returns once the pulse's goroutines have stopped; call it after done has
+// closed and the stream is closed.
 func (p *streamPulse) wait() { p.wg.Wait() }

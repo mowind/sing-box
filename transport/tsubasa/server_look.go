@@ -37,7 +37,7 @@ func unmappedAddr(a netip.AddrPort) netip.AddrPort {
 // name once: a relay sends nowhere else.
 func (s *Server) startLook(ctx context.Context) error {
 	lk := &serverLook{acc: mimic.NewAcceptor(s.keys.look, nil)}
-	lk.acc.Refuse = func(key int) bool { return s.keys.keys[key].refuse != "" }
+	lk.acc.Refuse = func(key int) bool { return s.keys.list()[key].refuse != "" }
 	if s.cfg.LookTarget != "" {
 		ua, err := net.ResolveUDPAddr("udp", s.cfg.LookTarget)
 		if err != nil {
@@ -100,9 +100,9 @@ func (s *Server) lookLong(ctx context.Context, pkt []byte, addr net.Addr, sink *
 	o := s.look.acc.Offer(from, pkt)
 	switch o.Verdict {
 	case mimic.FlightRefused:
-		s.keys.noteRefused(s.logger, s.keys.keys[o.Key], addr)
+		s.keys.noteRefused(s.logger, s.keys.list()[o.Key], addr)
 	case mimic.FlightAnswered:
-		key := s.keys.keys[o.Key]
+		key := s.keys.list()[o.Key]
 		if o.Path != nil {
 			// The handshake a further path of a session opens with. Nothing comes
 			// of it here: the path is the session's when a packet of the session
@@ -185,7 +185,7 @@ func (s *Server) sendRaw(sink *serverUDPSink, ds [][]byte, addr net.Addr) error 
 // noteKey remembers which key an address last authenticated under, so that its
 // packets are tried under that one first.
 func (s *Server) noteKey(from netip.AddrPort, key int) {
-	if len(s.keys.keys) < 2 {
+	if len(s.keys.list()) < 2 {
 		return
 	}
 	s.mu.Lock()
@@ -267,7 +267,7 @@ func (s *Server) askSiteQUIC(ctx context.Context, addr, host string) (mimic.Site
 // startSegLook sets up the look on a server whose wire is segments.
 func (s *Server) startSegLook(ctx context.Context) {
 	s.segLook = mimic.NewSegAcceptor(s.keys.look, nil)
-	s.segLook.Refuse = func(key int) bool { return s.keys.keys[key].refuse != "" }
+	s.segLook.Refuse = func(key int) bool { return s.keys.list()[key].refuse != "" }
 	go func() {
 		t := time.NewTicker(5 * time.Second)
 		defer t.Stop()
@@ -290,9 +290,9 @@ func (s *Server) lookSegment(ctx context.Context, pkt []byte, addr net.Addr, sin
 	o := s.segLook.Offer(from, pkt)
 	switch o.Verdict {
 	case mimic.SegRefused:
-		s.keys.noteRefused(s.logger, s.keys.keys[o.Key], addr)
+		s.keys.noteRefused(s.logger, s.keys.list()[o.Key], addr)
 	case mimic.SegAnswered:
-		key := s.keys.keys[o.Key]
+		key := s.keys.list()[o.Key]
 		if o.Session == nil {
 			if n, due := s.keys.failed.count(time.Now()); due {
 				s.logf("%d handshake(s) did not complete, the latest from %v: %v", n, addr, o.Err)
@@ -312,12 +312,12 @@ func (s *Server) lookSegment(ctx context.Context, pkt []byte, addr net.Addr, sin
 // been carried to the real site until it ended, if the server has one, or left
 // unanswered.
 func (s *Server) acceptLook(conn net.Conn) (tc *mimic.TLSConn, sess *Session, key *serverKey, ok bool) {
-	tc, sess, k, seen, err := s.keys.look.AcceptTLS(conn, func(key int) bool { return s.keys.keys[key].refuse != "" }, streamJunk)
+	tc, sess, k, seen, err := s.keys.look.AcceptTLS(conn, func(key int) bool { return s.keys.list()[key].refuse != "" }, streamJunk)
 	switch {
 	case err == nil:
-		return tc, sess, s.keys.keys[k], true
+		return tc, sess, s.keys.list()[k], true
 	case errors.Is(err, mimic.ErrRefusedKey):
-		s.keys.noteRefused(s.logger, s.keys.keys[k], conn.RemoteAddr())
+		s.keys.noteRefused(s.logger, s.keys.list()[k], conn.RemoteAddr())
 	case errors.Is(err, mimic.ErrNotOurs):
 		if n, due := s.keys.failed.count(time.Now()); due {
 			s.logf("%d connection(s) did not open with a handshake of this build, the latest from %v: %v", n, conn.RemoteAddr(), err)

@@ -5,10 +5,10 @@ import (
 	"context"
 	"errors"
 	"io"
-	"math/rand"
-	"sync"
 	"testing"
 	"time"
+
+	"github.com/sagernet/sing-box/transport/tsubasa/cc"
 )
 
 // sing-box-specific tests: Wait, StreamsOpen, ResetReceived and the
@@ -16,59 +16,14 @@ import (
 
 func newPair(t *testing.T, dropRate float64, tailRepair bool) (cli, srv *Conn) {
 	t.Helper()
-	rng := rand.New(rand.NewSource(99))
-	var rngMu sync.Mutex
-
-	var cRef, sRef *Conn
-	sendTo := func(target **Conn) func([]byte) error {
-		return func(p []byte) error {
-			rngMu.Lock()
-			drop := dropRate > 0 && rng.Float64() < dropRate
-			rngMu.Unlock()
-			if drop {
-				return nil
-			}
-			cp := append([]byte(nil), p...)
-			go func() {
-				if *target != nil {
-					(*target).Receive(cp)
-				}
-			}()
-			return nil
-		}
-	}
-
-	cli = New(Config{
-		Client:     true,
-		Send:       sendTo(&sRef),
-		MaxPacket:  func() int { return 1200 },
-		InitialRTT: 10 * time.Millisecond,
-		TailRepair: tailRepair,
-	})
-	srv = New(Config{
-		Client:     false,
-		Send:       sendTo(&cRef),
-		MaxPacket:  func() int { return 1200 },
-		InitialRTT: 10 * time.Millisecond,
-		TailRepair: tailRepair,
-	})
-	cRef = cli
-	sRef = srv
-	t.Cleanup(func() {
-		cli.Close()
-		srv.Close()
-		cli.Wait()
-		srv.Wait()
-	})
-	return cli, srv
+	cl, sv, _, _ := pair(t, pathSpec{delay: 10 * time.Millisecond, loss: dropRate}, func(c *Config) { c.TailRepair = tailRepair })
+	return cl, sv
 }
-
 func TestConnWaitAndStreamsOpen(t *testing.T) {
 	c := New(Config{
-		Client:     true,
-		Send:       func([]byte) error { return nil },
-		MaxPacket:  func() int { return 1200 },
-		InitialRTT: 10 * time.Millisecond,
+		Client:    true,
+		Send:      func([]byte, bool) error { return nil },
+		MaxPacket: func() int { return 1200 },
 	})
 	if _, err := c.Open("wait.test:443"); err != nil {
 		t.Fatal(err)
@@ -231,80 +186,40 @@ func TestStreamDatagramsAndTooLarge(t *testing.T) {
 func TestResumeLossOnlyPriming(t *testing.T) {
 	c := newConn(Config{
 		Client: true,
-		Resume: &Resume{Seen: 0.16},
+		Resume: &cc.Resume{Seen: 0.16},
 	})
-	if c.PacketLoss() < 0.15 || c.PacketLoss() > 0.17 {
-		t.Fatalf("expected loss primed to ~0.16, got %v", c.PacketLoss())
+	if c.loss.share < 0.15 || c.loss.share > 0.17 {
+		t.Fatalf("expected loss primed to ~0.16, got %v", c.loss.share)
 	}
-	if c.cr.state != crOff {
-		t.Fatalf("expected careful resume state crOff when Bandwidth==0, got %v", c.cr.state)
+	if got := c.path.View().Resume; got != "" {
+		t.Fatalf("expected careful resume off when Bandwidth==0, got %q", got)
 	}
 }
-
 func TestMaxDataDropRecoveryOnLossyLink(t *testing.T) {
-	var cli, srv *Conn
-	var dropMu sync.Mutex
-	droppedMaxData := false
-
-	sendTo := func(target **Conn, interceptMaxData bool) func([]byte) error {
-		return func(p []byte) error {
-			if interceptMaxData {
-				if _, _, frames, err := parsePacket(p); err == nil {
-					hasMaxData := false
-					for _, f := range frames {
-						if f.typ == fMaxData {
-							hasMaxData = true
-							break
-						}
-					}
-					if hasMaxData {
-						dropMu.Lock()
-						first := !droppedMaxData
-						droppedMaxData = true
-						dropMu.Unlock()
-						if first {
-							// Drop the very first fMaxData packet: rc.3 rebuilds it from repairs.
-							return nil
-						}
-					}
-				}
-			}
-			cp := append([]byte(nil), p...)
-			go func() {
-				if *target != nil {
-					(*target).Receive(cp)
-				}
-			}()
-			return nil
-		}
-	}
-
 	const win = 32 << 10
-	cli = New(Config{
-		Client:       true,
-		Send:         sendTo(&srv, true),
-		MaxPacket:    func() int { return 1200 },
-		StreamWindow: win,
-		ConnWindow:   win * 2,
-		InitialRTT:   15 * time.Millisecond,
-		Resume:       &Resume{Seen: 0.16},
-		TailRepair:   true,
+	droppedMaxData := false
+	cli, srv, up, _ := pair(t, pathSpec{delay: 15 * time.Millisecond}, func(c *Config) {
+		c.StreamWindow = win
+		c.ConnWindow = win * 2
+		c.Resume = &cc.Resume{Seen: 0.16}
+		c.TailRepair = true
 	})
-	srv = New(Config{
-		Client:       false,
-		Send:         sendTo(&cli, false),
-		MaxPacket:    func() int { return 1200 },
-		StreamWindow: win,
-		ConnWindow:   win * 2,
-		InitialRTT:   15 * time.Millisecond,
-		TailRepair:   true,
-	})
-	defer func() {
-		cli.Close()
-		srv.Close()
-		cli.Wait()
-		srv.Wait()
-	}()
+	up.drop = func(p []byte) bool {
+		if droppedMaxData {
+			return false
+		}
+		_, _, frames, err := parsePacket(p)
+		if err != nil {
+			return false
+		}
+		for _, f := range frames {
+			if f.typ == fMaxData {
+				droppedMaxData = true
+				return true
+			}
+		}
+		return false
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -343,7 +258,6 @@ func TestMaxDataDropRecoveryOnLossyLink(t *testing.T) {
 		t.Fatal(err)
 	}
 }
-
 func TestStreamSegHeadOutOfOrderDelivery(t *testing.T) {
 	c := newConn(Config{Client: true})
 	s := newStream(c, 1, "seg.test:80", true)
