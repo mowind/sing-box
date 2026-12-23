@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -33,9 +32,7 @@ import (
 // again, as is any flow that has come to carry nothing. A flow in use is
 // never touched: that is what holds a good one.
 type explorer struct {
-	said  atomic.Pointer[portsSaid] // the server's answer, from the loop that reads the wire
-	paths chan struct{}             // closed when the first flow is tried: the client now has paths to keep measured
-	once  sync.Once
+	said atomic.Pointer[portsSaid] // the server's answer, from the loop that reads the wire
 
 	// The rest is exploreLoop's own.
 	l *Link // the session it is about
@@ -252,7 +249,6 @@ func (c *Client) explore(l *Link, mw *multiWire) {
 			return
 		}
 	}
-	e.once.Do(func() { close(e.paths) })
 	port := e.draw(ports)
 	if err := c.drawFlow(l, mw, path, port); err != nil {
 		c.logf("path %d: a flow to port %d: %v", path, port, err)
