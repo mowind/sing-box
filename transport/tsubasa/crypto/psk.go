@@ -16,14 +16,40 @@ var derivedPSKCache = struct {
 
 // DerivePSKCached returns DerivePSK(password), memoized across calls.
 func DerivePSKCached(password string) []byte {
+	return DerivePSKsCached(password)[0]
+}
+
+// DerivePSKsCached derives any passwords not yet in the cache as a single
+// memory-bounded batch via DerivePSKs and returns each key in input order.
+func DerivePSKsCached(passwords ...string) [][]byte {
+	if len(passwords) == 0 {
+		return nil
+	}
 	derivedPSKCache.Lock()
 	defer derivedPSKCache.Unlock()
-	if k, ok := derivedPSKCache.keys[password]; ok {
-		return append([]byte(nil), k...)
+	fresh := make([]string, 0)
+	seenFresh := make(map[string]struct{})
+	for _, password := range passwords {
+		if _, ok := derivedPSKCache.keys[password]; ok {
+			continue
+		}
+		if _, ok := seenFresh[password]; ok {
+			continue
+		}
+		seenFresh[password] = struct{}{}
+		fresh = append(fresh, password)
 	}
-	k := DerivePSK(password)
-	derivedPSKCache.keys[password] = k
-	return append([]byte(nil), k...)
+	if len(fresh) > 0 {
+		derived := DerivePSKs(fresh...)
+		for i, k := range derived {
+			derivedPSKCache.keys[fresh[i]] = k
+		}
+	}
+	out := make([][]byte, len(passwords))
+	for i, password := range passwords {
+		out[i] = append([]byte(nil), derivedPSKCache.keys[password]...)
+	}
+	return out
 }
 
 // ParsePSK decodes a 32-byte pre-shared key from base64 (std, raw, url, raw-url)

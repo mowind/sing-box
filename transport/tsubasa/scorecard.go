@@ -3,24 +3,21 @@
 // window, it renders what the session's own accounts measured -- each path's
 // round trip split into the path's and this end's queue, its rate and whether
 // the path was full when it was measured, what each way lost, what repair left
-// of it, and how long nothing got through -- and a 0-100 score with a
-// plain-language verdict. The score is a transparent heuristic (printed beside
-// the numbers) weighted toward what decides experience: what the application
-// still loses after repair, the time nothing got through counted as all lost.
+// of it, and how long nothing got through -- and the session's Score.
 package tsubasa
 
 import (
 	"fmt"
-	"math"
 	"sort"
 	"strings"
 	"time"
 )
 
-// PathSample is one path as the link's account has it (link.PathStat).
+// PathSample is one path as the link's account has it (PathStat).
 type PathSample struct {
 	ID           uint8
 	Active       bool          // carries this end's traffic
+	CarriesIn    bool          // and the peer's
 	MinRTT       time.Duration // the path's, with no queue of this end's on it
 	SRTT, RTTVar time.Duration
 	Queue        time.Duration // this end's own queue on the way out, by the last report
@@ -37,14 +34,9 @@ type PathSample struct {
 type ScoreSample struct {
 	Paths                []PathSample
 	Silent               bool   // every way to the peer asked and not answered: nothing gets through
-	Delivered, Recovered uint64 // datagrams that reached this end, and those of them repair rebuilt (cumulative); streams resend what they lose and are not counted
-	Up, Down             uint64 // the application's bytes each way, in all: what keeps a path busy, not its keepalives
+	Sent                 uint64 // datagrams the peer has sent, in all; streams resend what they lose and are not counted
+	Delivered, Recovered uint64 // those of them that reached this end, and that repair rebuilt
 	Window               Window
-
-	// Legacy scalar fields, kept so the pre-310.29 autotune callers still build.
-	// Observe folds a non-zero legacy sample into one synthetic path when Paths is empty.
-	RTT, MinRTT time.Duration
-	BtlBw, Loss float64
 }
 
 // HopSample is one chain segment's measured quality, fed to ObserveHops for the
@@ -80,53 +72,39 @@ type pathAcc struct {
 
 // Scorecard accumulates samples over a window and renders a scorecard.
 type Scorecard struct {
-	start    time.Time
-	n        int
-	silent   int // samples nothing got through in
-	silences int // times it began
-	inSilent bool
-	paths    map[uint8]*pathAcc
-	excess   []time.Duration // per sample that carried something: the active paths' round trip over the path's own
-	lossIn   []float64       // per sample: what came lost before repair, over the paths that know
-	up, down uint64          // the last sample's
+	start     time.Time
+	n         int
+	last      ScoreSample
+	tally     scoreTally
+	sent      int64 // datagrams the peer sent
+	came      int64 // those that reached this end
+	recovered int64 // and those of them repair rebuilt
+	silences  int   // times nothing began to get through
+	inSilent  bool
+	paths     map[uint8]*pathAcc
+	window    Window
 
-	firstSet                       bool
-	firstDelivered, firstRecovered uint64
-	lastDelivered, lastRecovered   uint64
-	window                         Window
-
-	hops   map[int]*hopAcc // link-aware per-hop accumulation (nil until ObserveHops)
-	legacy bool            // a pre-310.29 scalar sample was seen
+	hops map[int]*hopAcc // link-aware per-hop accumulation (nil until ObserveHops)
 }
 
-// New starts a fresh card.
+// NewScorecard starts a fresh card.
 func NewScorecard() *Scorecard { return &Scorecard{start: time.Now(), paths: map[uint8]*pathAcc{}} }
 
-// Observe folds one sample in.
+// Observe folds one sample in. The counts of the first are what the others'
+// are counted from.
 func (c *Scorecard) Observe(s ScoreSample) {
-	legacy := len(s.Paths) == 0 && (s.RTT > 0 || s.MinRTT > 0 || s.BtlBw > 0 || s.Loss > 0)
-	if legacy {
-		c.legacy = true
-		s.Paths = []PathSample{{
-			ID: 0, Active: true,
-			MinRTT: s.MinRTT, SRTT: s.RTT,
-			Rate: s.BtlBw, Pressed: true,
-			LossIn: s.Loss, InKnown: true,
-		}}
+	if c.n > 0 {
+		c.sent += counted(s.Sent, c.last.Sent)
+		c.came += counted(s.Delivered, c.last.Delivered)
+		c.recovered += counted(s.Recovered, c.last.Recovered)
 	}
+	c.tally.add(scoreSecond(s))
+	c.last = s
 	c.n++
-	if s.Silent {
-		c.silent++
-		if !c.inSilent {
-			c.silences++
-		}
+	if s.Silent && !c.inSilent {
+		c.silences++
 	}
 	c.inSilent = s.Silent
-	var excess time.Duration
-	var lossIn float64
-	var nIn int
-	moved := legacy || (c.n > 1 && s.Up+s.Down > c.up+c.down)
-	c.up, c.down = s.Up, s.Down
 	for _, p := range s.Paths {
 		a := c.paths[p.ID]
 		if a == nil {
@@ -156,26 +134,11 @@ func (c *Scorecard) Observe(s ScoreSample) {
 		if p.InKnown {
 			a.lossIn += p.LossIn
 			a.nIn++
-			lossIn += p.LossIn
-			nIn++
 		}
 		if p.Active {
 			a.active++
-			if p.MinRTT > 0 && p.SRTT > p.MinRTT {
-				excess = max(excess, p.SRTT-p.MinRTT)
-			}
 		}
 	}
-	if moved { // an idle session's round trip says little: few samples, and none of its traffic
-		c.excess = append(c.excess, excess)
-	}
-	if nIn > 0 {
-		c.lossIn = append(c.lossIn, lossIn/float64(nIn))
-	}
-	if !c.firstSet {
-		c.firstDelivered, c.firstRecovered, c.firstSet = s.Delivered, s.Recovered, true
-	}
-	c.lastDelivered, c.lastRecovered = s.Delivered, s.Recovered
 	c.window = s.Window
 }
 
@@ -205,6 +168,14 @@ func (c *Scorecard) ObserveHops(hs []HopSample) {
 	}
 }
 
+// counted is how far a count has come from last: from nothing, in a new session.
+func counted(now, last uint64) int64 {
+	if now < last {
+		return int64(now)
+	}
+	return int64(now - last)
+}
+
 func counterDelta(last, first uint64) uint64 {
 	if last < first {
 		return 0
@@ -212,76 +183,8 @@ func counterDelta(last, first uint64) uint64 {
 	return last - first
 }
 
-func (c *Scorecard) delivered() uint64 { return counterDelta(c.lastDelivered, c.firstDelivered) }
-func (c *Scorecard) recovered() uint64 { return counterDelta(c.lastRecovered, c.firstRecovered) }
-
-// lossBefore is what came lost before repair, over the window.
-func (c *Scorecard) lossBefore() float64 {
-	if len(c.lossIn) == 0 {
-		return 0
-	}
-	var sum float64
-	for _, l := range c.lossIn {
-		sum += l
-	}
-	return sum / float64(len(c.lossIn))
-}
-
-// lossAfter estimates what the application still loses of the datagrams
-// that come: what came lost less the share repair rebuilt, both of the same
-// way. Streams resend what they lose: with no datagrams, nothing.
-func (c *Scorecard) lossAfter() float64 {
-	d := c.delivered()
-	if d == 0 {
-		if c.legacy {
-			return c.lossBefore()
-		}
-		return 0
-	}
-	return max(c.lossBefore()-float64(c.recovered())/float64(d), 0)
-}
-
-// unavailable is the share of the window nothing got through in.
-func (c *Scorecard) unavailable() float64 {
-	if c.n == 0 {
-		return 0
-	}
-	return float64(c.silent) / float64(c.n)
-}
-
-// base is the shortest of the active paths' own round trips.
-func (c *Scorecard) base() time.Duration {
-	var b time.Duration
-	for _, a := range c.paths {
-		if a.active > 0 && a.minRTT > 0 && (b == 0 || a.minRTT < b) {
-			b = a.minRTT
-		}
-	}
-	return b
-}
-
-// excessP95 is the 95th percentile of the round trip's excess over the path's own.
-func (c *Scorecard) excessP95() time.Duration {
-	if len(c.excess) == 0 {
-		return 0
-	}
-	s := append([]time.Duration(nil), c.excess...)
-	sort.Slice(s, func(i, j int) bool { return s[i] < s[j] })
-	return s[min(95*len(s)/100, len(s)-1)]
-}
-
-// Score is a 0-100 quality score: full marks less what breaks experience --
-// what is still lost after repair, the time nothing got through counted as
-// all of it lost -- and the round trip's excess over the path's own.
-func (c *Scorecard) Score() int {
-	score := 100.0
-	score -= math.Min(60, (c.lossAfter()+c.unavailable())*100*12) // 5% -> -60
-	if base := c.base(); base > 0 {
-		jitter := float64(c.excessP95()) / float64(base)
-		score -= math.Min(25, jitter*100*0.5) // 50% over the path's own -> -25
-	}
-	return int(max(score, 0) + 0.5)
-}
+// Score is the window's; ok is false while there is nothing to go by.
+func (c *Scorecard) Score() (points int, ok bool) { return c.tally.score() }
 
 func ScoreVerdict(s int) string {
 	switch {
@@ -342,15 +245,16 @@ func (c *Scorecard) Render() string {
 		}
 		fmt.Fprintf(&b, "             lost before repair: %s of what was sent, %s of what came\n", out, in)
 	}
-	if d := c.delivered(); d > 0 {
+	if c.sent > 0 {
+		lost := min(max(1-float64(c.came)/float64(c.sent), 0), 1)
 		fmt.Fprintf(&b, "  datagrams  %d received · %d rebuilt by repair · %.2f%% lost after it (%.2f%% before)\n",
-			d, c.recovered(), c.lossAfter()*100, c.lossBefore()*100)
+			c.came, c.recovered, lost*100, min(lost+float64(c.recovered)/float64(c.sent), 1)*100)
 	} else {
 		fmt.Fprintf(&b, "  datagrams  none received: streams resend what they lose\n")
 	}
-	if c.silent > 0 {
+	if down := c.tally.down; down > 0 {
 		fmt.Fprintf(&b, "  available  %.1f%% of %s (nothing got through %d time(s), %ds in all)\n",
-			(1-c.unavailable())*100, ran, c.silences, c.silent)
+			(1-float64(down)/float64(c.n))*100, ran, c.silences, down)
 	} else {
 		fmt.Fprintf(&b, "  available  all of %s\n", ran)
 	}
@@ -360,8 +264,11 @@ func (c *Scorecard) Render() string {
 	}
 	fmt.Fprintf(&b, "  window     %s\n", win)
 	c.renderChain(&b)
-	score := c.Score()
-	fmt.Fprintf(&b, "  SCORE      %d / 100  (%s)\n", score, ScoreVerdict(score))
+	if score, ok := c.Score(); ok {
+		fmt.Fprintf(&b, "  SCORE      %d / 100\n", score)
+	} else {
+		fmt.Fprintf(&b, "  SCORE      none: no round trip was measured\n")
+	}
 	return b.String()
 }
 

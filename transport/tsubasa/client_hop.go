@@ -38,6 +38,9 @@ func handshakeOver(ctx context.Context, tun wireConn, cfg Config) (*crypto.Sessi
 	var tries []attempt
 	now := time.Now()
 	end := now.Add(handshakeTimeout)
+	if deadline, ok := ctx.Deadline(); ok && deadline.Before(end) {
+		end = deadline
+	}
 	wait := handshakeRetry
 	buf := make([]byte, 2048)
 	for {

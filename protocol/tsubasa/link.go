@@ -1,15 +1,19 @@
 package tsubasa
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
+	mrand "math/rand/v2"
 	"net"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
 
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/transport/tsubasa"
+	"github.com/sagernet/sing/common/json/badoption"
 )
 
 // Link is a parsed tsubasa:// share link. Name is the link's fragment, or its
@@ -91,6 +95,14 @@ func ParseLink(raw string) (Link, error) {
 		}
 	}
 
+	var addresses badoption.Listable[netip.Prefix]
+	if rawIP := strings.TrimSpace(q.Get("ip")); rawIP != "" {
+		addresses, err = parseLinkAddresses(rawIP)
+		if err != nil {
+			return Link{}, fmt.Errorf("ip: %w", err)
+		}
+	}
+
 	options := option.TsubasaClientEndpointOptions{
 		ServerOptions: option.ServerOptions{
 			Server:     host,
@@ -98,6 +110,7 @@ func ParseLink(raw string) (Link, error) {
 		},
 		Transport: transport,
 		Via:       via,
+		Address:   addresses,
 	}
 	if u.User != nil {
 		passphrase := u.User.Username()
@@ -193,6 +206,62 @@ func ValidateSNI(name string) error {
 	return nil
 }
 
+// parseLinkAddresses parses the comma-separated CIDR list carried in a
+// tsubasa:// link's ip= query parameter. When an entry is a masked IPv4
+// network prefix (e.g. 10.9.0.0/24 from tsubasa-tun -multi -link), a usable
+// host address is drawn from the upper part of the subnet, matching yamabiko's
+// firstTunAddr.
+func parseLinkAddresses(raw string) ([]netip.Prefix, error) {
+	parts := strings.Split(raw, ",")
+	out := make([]netip.Prefix, 0, len(parts))
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			return nil, fmt.Errorf("empty prefix in %q", raw)
+		}
+		p, err := netip.ParsePrefix(part)
+		if err != nil {
+			return nil, fmt.Errorf("invalid prefix %q: %w", part, err)
+		}
+		if p == p.Masked() && p.Addr().Is4() && p.Bits() >= 8 && p.Bits() <= 29 {
+			size := 1 << (32 - p.Bits())
+			from := min(64, size/2)
+			a := p.Addr().As4()
+			binary.BigEndian.PutUint32(a[:], binary.BigEndian.Uint32(a[:])+uint32(from+mrand.IntN(size-1-from)))
+			p = netip.PrefixFrom(netip.AddrFrom4(a), p.Bits())
+		}
+		if err := usableIPv4Host(p); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, nil
+}
+
+// ValidateLinkIP validates the comma-separated tunnel prefix list for a
+// tsubasa:// link's ip= query parameter and returns the normalized string.
+func ValidateLinkIP(raw string) (string, error) {
+	parts := strings.Split(raw, ",")
+	normalized := make([]string, 0, len(parts))
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			return "", fmt.Errorf("empty prefix in %q", raw)
+		}
+		p, err := netip.ParsePrefix(part)
+		if err != nil {
+			return "", fmt.Errorf("invalid prefix %q: %w", part, err)
+		}
+		if !(p == p.Masked() && p.Addr().Is4() && p.Bits() >= 8 && p.Bits() <= 29) {
+			if err := usableIPv4Host(p); err != nil {
+				return "", err
+			}
+		}
+		normalized = append(normalized, p.String())
+	}
+	return strings.Join(normalized, ","), nil
+}
+
 // applyTsubasaLink fills link-derived fields in options. Non-empty fields
 // already set in options take precedence; servers replaces the link's server.
 func applyTsubasaLink(options *option.TsubasaClientEndpointOptions, link Link) {
@@ -231,6 +300,9 @@ func applyTsubasaLink(options *option.TsubasaClientEndpointOptions, link Link) {
 	}
 	if options.Via == "" && options.ViaPSK == "" {
 		options.Via = linkOptions.Via
+	}
+	if len(options.Address) == 0 {
+		options.Address = linkOptions.Address
 	}
 	options.Link = ""
 }

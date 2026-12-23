@@ -1178,7 +1178,7 @@ func (s *Server) hint(from netip.AddrPort, key int) {
 func (s *Server) unwrap(pkt []byte, addr net.Addr) (inner []byte, key int, ok bool) {
 	ks := s.keys.list()
 	if len(ks) == 1 {
-		inner, err := ks[0].obf.Unwrap(pkt)
+		inner, err := unwrapIn(ks[0].obf, pkt)
 		return inner, 0, err == nil
 	}
 	fits := func(i int) bool {
@@ -1223,11 +1223,21 @@ func (s *Server) unwrap(pkt []byte, addr net.Addr) (inner []byte, key int, ok bo
 	if !exact || hint != key {
 		s.hint(from, key)
 	}
-	inner, err := ks[key].obf.Unwrap(pkt)
+	inner, err := unwrapIn(ks[key].obf, pkt)
 	return inner, key, err == nil
 }
 
 func (s *Server) outbound(ss *serverSession, b []byte, addr net.Addr) ([]byte, net.Addr) {
+	addr = ss.leaving(b, addr)
+	if ss.key != nil && ss.key.obf != nil {
+		b = ss.key.obf.Wrap(b)
+	}
+	return b, addr
+}
+
+// leaving counts a sealed datagram out, and is where it goes: addr, or the
+// address of the path it was sealed for.
+func (ss *serverSession) leaving(b []byte, addr net.Addr) net.Addr {
 	if ss.link != nil && len(b) >= 12 && binary.BigEndian.Uint32(b[0:4]) == ss.link.ID() {
 		if path := b[4] & 0x7f; path != 0 && int(path) < MaxPaths {
 			if a := ss.pathAddr(path); a != nil {
@@ -1236,10 +1246,7 @@ func (s *Server) outbound(ss *serverSession, b []byte, addr net.Addr) ([]byte, n
 		}
 	}
 	ss.out.Add(uint64(len(b)))
-	if ss.key != nil && ss.key.obf != nil {
-		b = ss.key.obf.Wrap(b)
-	}
-	return b, addr
+	return addr
 }
 
 func (s *Server) writeUDPTo(ss *serverSession, wire []byte, addr net.Addr) (int, error) {
@@ -1431,19 +1438,21 @@ func (s *Server) handle(ctx context.Context, sink *serverUDPSink, pkt []byte, ad
 		return
 	}
 	ss.in.Add(uint64(len(pkt)))
-	evs, path, newest, err := ss.link.DecodeOn(pkt)
+	var room [1]Event
+	now := time.Now()
+	evs, path, newest, err := ss.link.DecodeOnRoom(room[:], pkt, now)
 	if err != nil {
 		return
 	}
 	if !newest {
-		ss.touch(path, nil)
+		ss.touchAt(path, nil, now)
 	} else {
 		if port, ok := sink.wire.(*portSock); ok {
 			if ua := asUDPAddr(addr); ua != nil {
 				port.confirm(ua)
 			}
 		}
-		if ss.touch(path, addr) {
+		if ss.touchAt(path, addr, now) {
 			ss.link.PathMoved(path)
 		}
 	}
@@ -2112,7 +2121,7 @@ func (s *Server) reaper(ctx context.Context) {
 			for id, ss := range s.sessions {
 				if n := ss.sent.Load(); n != ss.sentSeen {
 					ss.sentSeen = n
-					ss.touch(0, nil)
+					ss.touchAt(0, nil, now)
 				}
 				if _, last := ss.snapshot(); last.Before(cutoff) {
 					delete(s.sessions, id)
@@ -2424,6 +2433,10 @@ func (s *Server) sendStream(st *serverStreams, token uint32, p []byte, filler bo
 	return err
 }
 
+// batchRoom is where a batch's datagrams are built, each in its place from
+// the first byte on the wire to the last: sent, it is another batch's.
+var batchRoom = sync.Pool{New: func() any { return new([64][2048]byte) }}
+
 func (s *Server) sendStreamBatch(st *serverStreams, token uint32, pkts [][]byte, filler []bool) error {
 	if len(pkts) == 0 {
 		return nil
@@ -2437,21 +2450,43 @@ func (s *Server) sendStreamBatch(st *serverStreams, token uint32, pkts [][]byte,
 	if peer == nil {
 		return net.ErrClosed
 	}
+	room := batchRoom.Get().(*[64][2048]byte)
+	defer batchRoom.Put(room)
+	var shape wireShaper
+	if ss.key != nil {
+		shape = ss.key.obf
+	}
+	front := 0 // what goes ahead of the sealed packet, in its place
+	in, inPlace := shape.(*Obfuscator)
+	if inPlace {
+		front = in.Overhead()
+	}
 	wires := make([][]byte, 0, len(pkts))
 	targets := make([]net.Addr, 0, len(pkts))
 	var firstErr error
+	now := time.Now()
 	for i, p := range pkts {
-		w, err := ss.link.EncodeStream(token, p, filler[i])
+		var b []byte
+		if i < len(room) {
+			b = room[i][:front]
+		} else {
+			b = make([]byte, front)
+		}
+		w, err := ss.link.AppendStream(b, token, p, filler[i], now)
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}
 			continue
 		}
-		var target net.Addr
-		w, target = s.outbound(ss, w, peer)
+		target := ss.leaving(w[front:], peer)
 		if target == nil {
 			target = peer
+		}
+		if inPlace {
+			in.WrapIn(w)
+		} else if shape != nil {
+			w = shape.Wrap(w)
 		}
 		wires = append(wires, w)
 		targets = append(targets, target)

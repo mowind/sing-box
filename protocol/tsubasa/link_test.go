@@ -2,6 +2,7 @@ package tsubasa
 
 import (
 	"context"
+	"net/netip"
 	"strings"
 	"testing"
 
@@ -468,4 +469,43 @@ func TestNewClientEndpointRejectsInvalidLookName(t *testing.T) {
 	_, err := NewClientEndpoint(context.Background(), nil, logger, "test", options)
 	require.ErrorContains(t, err, "client: look_name")
 	require.ErrorContains(t, err, "invalid character")
+}
+
+func TestParseLinkIP(t *testing.T) {
+	link, err := ParseLink("tsubasa://secret@host:15300?ip=10.9.0.5/24,fd00::5/64#node")
+	require.NoError(t, err)
+	require.Equal(t, []netip.Prefix{
+		netip.MustParsePrefix("10.9.0.5/24"),
+		netip.MustParsePrefix("fd00::5/64"),
+	}, []netip.Prefix(link.Options.Address))
+
+	// Masked IPv4 network (as produced by tsubasa-tun -multi -link) draws a
+	// usable host address inside the subnet.
+	link, err = ParseLink("tsubasa://secret@host:15300?ip=10.9.0.0/24")
+	require.NoError(t, err)
+	require.Len(t, link.Options.Address, 1)
+	p := link.Options.Address[0]
+	require.Equal(t, 24, p.Bits())
+	require.True(t, netip.MustParsePrefix("10.9.0.0/24").Contains(p.Addr()))
+	require.NotEqual(t, netip.MustParseAddr("10.9.0.0"), p.Addr())
+	require.NotEqual(t, netip.MustParseAddr("10.9.0.255"), p.Addr())
+	require.NoError(t, usableIPv4Host(p))
+
+	// Explicit address overrides link ip=.
+	opts := option.TsubasaClientEndpointOptions{
+		Address: []netip.Prefix{netip.MustParsePrefix("10.8.0.2/24")},
+	}
+	applyTsubasaLink(&opts, link)
+	require.Equal(t, []netip.Prefix{netip.MustParsePrefix("10.8.0.2/24")}, []netip.Prefix(opts.Address))
+
+	// Empty address inherits link ip=.
+	var inherited option.TsubasaClientEndpointOptions
+	applyTsubasaLink(&inherited, link)
+	require.Equal(t, []netip.Prefix{p}, []netip.Prefix(inherited.Address))
+
+	// Invalid / broadcast ip= rejected.
+	_, err = ParseLink("tsubasa://secret@host:15300?ip=10.9.0.255/24")
+	require.ErrorContains(t, err, "broadcast")
+	_, err = ParseLink("tsubasa://secret@host:15300?ip=not-a-prefix")
+	require.ErrorContains(t, err, "invalid prefix")
 }

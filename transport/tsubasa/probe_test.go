@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -229,5 +230,82 @@ func TestClientProbeUsesStaticPortRange(t *testing.T) {
 	plan := client.dial[key]
 	if plan.port != listenPort || !plan.pending {
 		t.Fatalf("Probe changed the dial plan: port=%d pending=%v, want %d true", plan.port, plan.pending, listenPort)
+	}
+}
+
+// A probe goes as the client's handshake: an init lost on the way is followed
+// by another, and the probe answers, with the round trip of the init that was
+// answered.
+func TestProbeSendsAgainWhereAnInitIsLost(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	psk := DerivePSKCached("probe-retry-secret")
+	cfg := Config{PSK: psk, DisablePQ: true, Logger: logger.NOP()}
+	srv, err := NewServer(ServerOptions{
+		Context: ctx,
+		Logger:  logger.NOP(),
+		Config:  cfg,
+		Handler: noopServerHandler{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	srvConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srvConn.Close()
+	go func() {
+		_ = srv.ServePacketConn(ctx, srvConn)
+	}()
+
+	// Between the two, a path that loses the first datagram it is given.
+	shim, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer shim.Close()
+	toServer, err := net.DialUDP("udp", nil, srvConn.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer toServer.Close()
+	var clientAddr atomic.Pointer[net.UDPAddr]
+	go func() {
+		b := make([]byte, 2048)
+		for first := true; ; first = false {
+			n, from, rerr := shim.ReadFromUDP(b)
+			if rerr != nil {
+				return
+			}
+			clientAddr.Store(from)
+			if !first {
+				_, _ = toServer.Write(b[:n])
+			}
+		}
+	}()
+	go func() {
+		b := make([]byte, 2048)
+		for {
+			n, rerr := toServer.Read(b)
+			if rerr != nil {
+				return
+			}
+			if c := clientAddr.Load(); c != nil {
+				_, _ = shim.WriteToUDP(b[:n], c)
+			}
+		}
+	}()
+
+	pctx, pcancel := context.WithTimeout(ctx, 2*time.Second)
+	defer pcancel()
+	rtt, err := Probe(pctx, N.SystemDialer, M.SocksaddrFromNet(shim.LocalAddr()), cfg, "udp", nil)
+	if err != nil {
+		t.Fatalf("a probe whose first init was lost: %v", err)
+	}
+	if rtt >= handshakeRetry {
+		t.Errorf("rtt = %v: the wait for the lost init is counted", rtt)
 	}
 }

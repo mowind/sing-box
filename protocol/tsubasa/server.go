@@ -131,6 +131,24 @@ func NewServerEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 	}
 	cfg.LookTarget = options.LookTarget
 	cfg.Transport = serverConfigTransport(serveUDP, serveFakeTCP)
+	// Batch-derive all unique passwords up front so a server with many users
+	// derives them in a single memory-bounded Argon2id pass.
+	var pendingPasswords []string
+	if options.CarryListen != "" && options.CarryPassword != "" && options.CarryPSK == "" {
+		pendingPasswords = append(pendingPasswords, options.CarryPassword)
+	}
+	if options.Password != "" && options.PSK == "" {
+		pendingPasswords = append(pendingPasswords, options.Password)
+	}
+	for _, user := range options.Users {
+		if user.Password != "" && user.PSK == "" {
+			pendingPasswords = append(pendingPasswords, user.Password)
+		}
+	}
+	if len(pendingPasswords) > 0 {
+		_ = tsubasa.DerivePSKsCached(pendingPasswords...)
+	}
+
 	var carryPSK []byte
 	if options.CarryListen != "" {
 		carryPSK, err = resolveCarryPSK(options.CarryPassword, options.CarryPSK)

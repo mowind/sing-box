@@ -34,6 +34,7 @@ func saveTsubasaLinkGlobals(t *testing.T) {
 	oldVia := tsubasaLinkVia
 	oldName := tsubasaLinkName
 	oldHop := tsubasaLinkHop
+	oldIP := tsubasaLinkIP
 	oldTag := tsubasaConfigTag
 	oldConfigTransport := tsubasaConfigTransport
 	t.Cleanup(func() {
@@ -46,6 +47,7 @@ func saveTsubasaLinkGlobals(t *testing.T) {
 		tsubasaLinkVia = oldVia
 		tsubasaLinkName = oldName
 		tsubasaLinkHop = oldHop
+		tsubasaLinkIP = oldIP
 		tsubasaConfigTag = oldTag
 		tsubasaConfigTransport = oldConfigTransport
 	})
@@ -247,4 +249,31 @@ func TestGenerateTsubasaLinkValidation(t *testing.T) {
 	tsubasaLinkObfs = "quic"
 	_, err = captureTsubasaStdout(t, generateTsubasaLink)
 	require.ErrorContains(t, err, "link: look=quic takes the obfuscation's place; the link has both")
+}
+
+func TestGenerateTsubasaLinkIP(t *testing.T) {
+	saveTsubasaLinkGlobals(t)
+	tsubasaLinkServer = "example.com:15300"
+	tsubasaLinkPassword = "secret"
+	tsubasaLinkTransport = "udp"
+	tsubasaLinkObfs = "tls"
+	tsubasaLinkSNI = ""
+	tsubasaLinkLook = ""
+	tsubasaLinkVia = ""
+	tsubasaLinkName = "node"
+	tsubasaLinkHop = ""
+
+	tsubasaLinkIP = "10.9.0.5/24,fd00::5/64"
+	out, err := captureTsubasaStdout(t, generateTsubasaLink)
+	require.NoError(t, err)
+	require.Contains(t, out, "ip=10.9.0.5%2F24%2Cfd00%3A%3A5%2F64")
+
+	tsubasaLinkIP = "10.9.0.0/24"
+	out, err = captureTsubasaStdout(t, generateTsubasaLink)
+	require.NoError(t, err)
+	require.Contains(t, out, "ip=10.9.0.0%2F24")
+
+	tsubasaLinkIP = "10.9.0.255/24"
+	_, err = captureTsubasaStdout(t, generateTsubasaLink)
+	require.ErrorContains(t, err, "broadcast")
 }

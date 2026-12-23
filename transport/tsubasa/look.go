@@ -34,6 +34,14 @@ type wireShaper interface {
 	PeekSID(pkt []byte) (sid uint32, ok bool)
 }
 
+// unwrapIn is w.Unwrap, where the packet lies if w does that: pkt is spent.
+func unwrapIn(w wireShaper, pkt []byte) ([]byte, error) {
+	if o, ok := w.(*Obfuscator); ok {
+		return o.UnwrapIn(pkt)
+	}
+	return w.Unwrap(pkt)
+}
+
 // shapedWire is a client's socket under the QUIC look: data packets go out and
 // come in as short-header packets. What arrives and is not one -- a late copy of
 // the server's handshake flight, a stray -- is passed over, not reported: the
@@ -44,8 +52,8 @@ type shapedWire struct {
 }
 
 func (w *shapedWire) Read(p []byte) (int, error) {
-	bp := obfsReadPool.Get().(*[]byte)
-	defer obfsReadPool.Put(bp)
+	bp := obfsPool.Get().(*[]byte)
+	defer obfsPool.Put(bp)
 	buf := *bp
 	for {
 		n, err := w.c.Read(buf)

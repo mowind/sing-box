@@ -12,8 +12,9 @@ import (
 )
 
 const (
-	Overhead = crypto.Overhead
-	MaxPaths = crypto.MaxPaths
+	Overhead   = crypto.Overhead
+	HeaderSize = crypto.HeaderSize
+	MaxPaths   = crypto.MaxPaths
 	PSKSize  = crypto.PSKSize
 	HSPadTo  = crypto.HSPadTo
 	HSMax    = crypto.HSMax
@@ -68,8 +69,10 @@ var (
 	HandshakeSize     = crypto.HandshakeSize
 	ParseCounter      = crypto.ParseCounter
 
-	DerivePSK       = crypto.DerivePSK
-	DerivePSKCached = crypto.DerivePSKCached
+	DerivePSK        = crypto.DerivePSK
+	DerivePSKs       = crypto.DerivePSKs
+	DerivePSKCached  = crypto.DerivePSKCached
+	DerivePSKsCached = crypto.DerivePSKsCached
 	ParsePSK        = crypto.ParsePSK
 	FormatPSK       = crypto.FormatPSK
 	PrimePSK        = crypto.PrimePSK

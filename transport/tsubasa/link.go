@@ -11,6 +11,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net/netip"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -181,6 +182,7 @@ type Link struct {
 
 	nDelivered atomic.Uint64 // application datagrams handed up (received + reconstructed)
 	nRecovered atomic.Uint64 // of those, rebuilt from FEC repairs (loss masked)
+	nSent      atomic.Uint64 // datagrams the peer has sent, by the highest number of one that came
 	nRebuilt   atomic.Uint64 // the peer's packets rebuilt from repairs, whatever they held (Rebuilt)
 	timed      atomic.Bool   // what this end sends is reported on: its sends are recorded (sealOn)
 	onReport   atomic.Pointer[[]func()]
@@ -464,22 +466,23 @@ func (l *Link) sealWith(path uint8, pl []byte, flags byte, traffic bool) []byte 
 	case TypeData, TypeFrag, TypeFecData, TypeFecRepair, TypeStream:
 		carries = true
 	}
-	return l.sealAs(path, pl, flags, traffic, !carries)
+	return l.sealAs(nil, path, pl, flags, traffic, !carries, time.Time{})
 }
 
 // sealAs is sealWith for a datagram the caller knows the kind of. filler: it
 // goes without there having been anything to send, so the path's rate is
-// not measured by it (cc.Estimator.OnSend).
-func (l *Link) sealAs(path uint8, pl []byte, flags byte, traffic, filler bool) []byte {
+// not measured by it (cc.Estimator.OnSend). It is sealed onto dst: pl may lie
+// where it goes (crypto.Session.AppendSealed), and is spent then. now is when
+// it goes, or zero: the clock is then read, where that is asked for.
+func (l *Link) sealAs(dst []byte, path uint8, pl []byte, flags byte, traffic, filler bool, now time.Time) []byte {
 	timed := l.timed.Load()
-	var now time.Time
-	if timed {
+	if timed && now.IsZero() {
 		now = time.Now()
 	}
 	if traffic {
 		if c := &l.ctl; (c.owed.Load()&(1<<path) != 0 || c.due.Load() != 0) && !l.PQPending() {
 			at := now
-			if !timed {
+			if at.IsZero() {
 				at = time.Now()
 			}
 			if room := l.roomBehind(len(pl)); room > 0 {
@@ -491,8 +494,11 @@ func (l *Link) sealAs(path uint8, pl []byte, flags byte, traffic, filler bool) [
 	}
 	first := pl[0]
 	pl[0] |= flags
-	wire := l.sess.SealPath(path, pl)
-	pl[0] = first
+	out := l.sess.AppendSealed(dst, path, pl)
+	if dst == nil {
+		pl[0] = first
+	}
+	wire := out[len(dst):]
 	if !timed {
 		// No report is asked of what this end sends: a record of when each
 		// packet went would be kept for nobody, at a clock read a packet.
@@ -500,7 +506,7 @@ func (l *Link) sealAs(path uint8, pl []byte, flags byte, traffic, filler bool) [
 		if flags&FlagWant != 0 {
 			l.asked(path, time.Now())
 		}
-		return wire
+		return out
 	}
 	l.paths[path].est.OnSend(binary.BigEndian.Uint64(wire[4:12]), len(wire), now, filler)
 	if traffic {
@@ -509,7 +515,7 @@ func (l *Link) sealAs(path uint8, pl []byte, flags byte, traffic, filler bool) [
 	if flags&FlagWant != 0 {
 		l.asked(path, now)
 	}
-	return wire
+	return out
 }
 
 // MinRTT and BtlBw expose the path estimates (for the scorecard / CC pacer).
@@ -721,11 +727,18 @@ func (l *Link) MaxStreamPayload() int {
 // filler: the packet has nothing in it that was waiting to be sent.
 func (l *Link) EncodeStream(token uint32, pkt []byte, fillerArg ...bool) ([]byte, error) {
 	filler := len(fillerArg) > 0 && fillerArg[0]
-	w, _, err := l.encodeStream(token, pkt, filler)
+	w, _, err := l.appendStream(nil, token, pkt, filler, time.Now())
 	return w, err
 }
 
-func (l *Link) encodeStream(token uint32, pkt []byte, filler bool) ([]byte, uint8, error) {
+// AppendStream is EncodeStream onto dst, of a packet that goes at now: where
+// dst has the room, the packet is built and sealed there, copied once.
+func (l *Link) AppendStream(dst []byte, token uint32, pkt []byte, filler bool, now time.Time) ([]byte, error) {
+	w, _, err := l.appendStream(dst, token, pkt, filler, now)
+	return w, err
+}
+
+func (l *Link) appendStream(dst []byte, token uint32, pkt []byte, filler bool, now time.Time) ([]byte, uint8, error) {
 	if l.PQPending() {
 		return nil, 0, ErrNotReady
 	}
@@ -737,34 +750,29 @@ func (l *Link) encodeStream(token uint32, pkt []byte, filler bool) ([]byte, uint
 	if len(chunks) != 1 || chunks[0].Frag {
 		return nil, 0, fmt.Errorf("link: stream packet of %d B does not fit one datagram", len(pkt))
 	}
-	f, err := BuildStreamFrame(token, pkt, chunks[0].PadTo)
+	at := len(dst) + HeaderSize
+	dst = slices.Grow(dst, Overhead+max(chunks[0].PadTo, StreamHdr+len(pkt)))
+	f, err := AppendStreamFrame(dst[:at], token, pkt, chunks[0].PadTo)
 	if err != nil {
 		return nil, 0, err
 	}
 	if l.ps.watched() {
-		l.ps.lastData.Store(time.Now().UnixNano())
+		l.ps.lastData.Store(now.UnixNano())
 	}
 	path := l.ps.pickSteady()
-	return l.sealAs(path, f, 0, true, filler), path, nil
+	return l.sealAs(dst, path, f[at:], 0, true, filler, now), path, nil
 }
 
 // EncodeStreamInto is the sing-box fast path: it leaves headroom bytes free at
 // the start of the returned slice for the outer obfuscation layer and reports
 // the path the packet went on.
 func (l *Link) EncodeStreamInto(dst []byte, headroom int, token uint32, pkt []byte) ([]byte, uint8, error) {
-	w, path, err := l.encodeStream(token, pkt, false)
-	if err != nil {
-		return nil, 0, err
-	}
-	total := headroom + len(w)
-	var out []byte
-	if cap(dst) >= total {
-		out = dst[:total]
+	if cap(dst) < headroom {
+		dst = make([]byte, headroom, headroom+Overhead+StreamHdr+len(pkt))
 	} else {
-		out = make([]byte, total)
+		dst = dst[:headroom]
 	}
-	copy(out[headroom:], w)
-	return out, path, nil
+	return l.appendStream(dst, token, pkt, false, time.Now())
 }
 
 // buildInners turns sizing chunks into inner DATA/FRAG frames.
@@ -1201,7 +1209,16 @@ func (l *Link) sealNack(entries []NackEntry) []byte {
 
 // Decode authenticates one wire datagram and returns the resulting events.
 func (l *Link) Decode(wire []byte) ([]Event, error) {
-	evs, _, err := l.decode(wire)
+	evs, _, err := l.decode(nil, wire, time.Now(), false)
+	return evs, err
+}
+
+// DecodeInto is Decode of a datagram that came at now, with the events in
+// room, where they fit: one is what most datagrams make. The datagram is
+// spent: a stream packet is read where it lay in it, and is there until wire
+// is written to again.
+func (l *Link) DecodeInto(room []Event, wire []byte, now time.Time) ([]Event, error) {
+	evs, _, err := l.decode(room[:0], wire, now, true)
 	return evs, err
 }
 
@@ -1210,7 +1227,14 @@ func (l *Link) Decode(wire []byte) ([]Event, error) {
 // come from is taken from the newest, so that one that was overtaken on the
 // way does not move the path back to a flow it has left.
 func (l *Link) DecodeOn(wire []byte) (evs []Event, path uint8, newest bool, err error) {
-	evs, pk, err := l.decode(wire)
+	evs, pk, err := l.decode(nil, wire, time.Now(), false)
+	return evs, pk.Path, pk.newest, err
+}
+
+// DecodeOnRoom is DecodeInto that also says which path the datagram came on,
+// and whether it is the newest to have come on that path.
+func (l *Link) DecodeOnRoom(room []Event, wire []byte, now time.Time) (evs []Event, path uint8, newest bool, err error) {
+	evs, pk, err := l.decode(room[:0], wire, now, true)
 	return evs, pk.Path, pk.newest, err
 }
 
@@ -1226,8 +1250,16 @@ func (l *Link) DecodeOnInto(rxBuf, wire []byte, now time.Time, onStream func(tok
 	if err != nil {
 		return nil, pk.Path, rxBuf, err
 	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	owned := pl
+	if FrameTypeOf(pl) != TypeStream {
+		owned = append([]byte(nil), pl...) // what is made of any other frame may be kept
+	}
+	var room [1]Event
 	l.decodeMu.Lock()
-	evs, arr, err := l.opened(pl, pk, wire)
+	evs, arr, err := l.opened(room[:0], owned, pk, wire, now)
 	l.decodeMu.Unlock()
 	if err != nil {
 		return nil, pk.Path, pl, err
@@ -1241,7 +1273,14 @@ func (l *Link) DecodeOnInto(rxBuf, wire []byte, now time.Time, onStream func(tok
 			}
 			out = append(out, ev)
 		}
+		if len(out) == 0 {
+			return nil, arr.Path, pl, nil
+		}
 		evs = out
+	}
+	// If evs still points to the stack-allocated room, copy it before returning.
+	if len(evs) > 0 && &evs[0] == &room[0] {
+		evs = append([]Event(nil), evs...)
 	}
 	return evs, arr.Path, pl, nil
 }
@@ -1252,19 +1291,26 @@ type arrival struct {
 	newest bool // no later packet of its path had arrived
 }
 
-func (l *Link) decode(wire []byte) ([]Event, arrival, error) {
+func (l *Link) decode(room []Event, wire []byte, now time.Time, in bool) ([]Event, arrival, error) {
 	l.decodeMu.Lock()
 	defer l.decodeMu.Unlock()
-	pl, opened, err := l.sess.OpenPacket(wire)
+	open := (*Session).OpenPacket
+	if in {
+		open = (*Session).OpenPacketIn
+	}
+	pl, opened, err := open(l.sess, wire)
 	pk := arrival{PacketMeta: opened}
 	if err != nil {
 		return nil, pk, err
 	}
-	return l.opened(pl, opened, wire)
+	if in && FrameTypeOf(pl) != TypeStream {
+		pl = append([]byte(nil), pl...) // what is made of any other frame may be kept
+	}
+	return l.opened(room, pl, opened, wire, now)
 }
 
 // opened takes a datagram whose plaintext is pl; the caller holds decodeMu.
-func (l *Link) opened(pl []byte, packet PacketMeta, wire []byte) ([]Event, arrival, error) {
+func (l *Link) opened(room []Event, pl []byte, packet PacketMeta, wire []byte, now time.Time) ([]Event, arrival, error) {
 	pk := arrival{PacketMeta: packet}
 	pl, fields, want, perr := Split(pl)
 	var f Frame
@@ -1288,7 +1334,6 @@ func (l *Link) opened(pl []byte, packet PacketMeta, wire []byte) ([]Event, arriv
 	}
 	if len(wire) >= 12 { // record delivery for the ACKs we send back to the peer
 		ctr := binary.BigEndian.Uint64(wire[4:12])
-		now := time.Now()
 		traffic := false
 		if perr == nil {
 			switch f.Type {
@@ -1347,9 +1392,9 @@ func (l *Link) opened(pl []byte, packet PacketMeta, wire []byte) ([]Event, arriv
 	if perr != nil {
 		return nil, pk, perr
 	}
-	evs := l.route(f)
+	evs := l.route(room, f)
 	if len(fields) > 0 || want {
-		more, fresh, repeat := l.told(fields, pk.Path, time.Now(), f.Type != TypeStream)
+		more, fresh, repeat := l.told(fields, pk.Path, now, f.Type != TypeStream)
 		evs = append(evs, more...)
 		if want || fresh || repeat && f.Type == TypeNone {
 			// Asked, or told something new: answered at once, not when
@@ -1364,9 +1409,13 @@ func (l *Link) opened(pl []byte, packet PacketMeta, wire []byte) ([]Event, arriv
 	return evs, pk, nil
 }
 
-func (l *Link) route(f Frame) []Event {
+func (l *Link) route(room []Event, f Frame) []Event {
 	switch f.Type {
-	case TypeData, TypeFrag:
+	case TypeData:
+		l.came(f.Seq)
+		l.nDelivered.Add(1)
+		return append(room, Event{Type: EventData, Data: f.Data, Seq: f.Seq})
+	case TypeFrag:
 		evs := l.routeData(f)
 		l.count(evs, false)
 		return evs
@@ -1383,7 +1432,7 @@ func (l *Link) route(f Frame) []Event {
 		}
 		return []Event{ev}
 	case TypeStream:
-		return []Event{{Type: EventStream, Data: append([]byte(nil), f.Data...), Token: f.Token}}
+		return append(room, Event{Type: EventStream, Data: f.Data, Token: f.Token})
 	case TypeFecData:
 		if l.dec == nil {
 			evs := l.routeInner(f.Data)
@@ -1428,6 +1477,7 @@ func (l *Link) count(evs []Event, reconstructed bool) {
 	}
 	for _, ev := range evs {
 		if ev.Type == EventData {
+			l.came(ev.Seq)
 			l.nDelivered.Add(1)
 			if reconstructed {
 				l.nRecovered.Add(1)
@@ -1474,6 +1524,22 @@ func (l *Link) Steady() *cc.Estimator { return l.paths[l.ps.pickSteady()].est }
 func (l *Link) LastRTT() time.Duration { return l.activeStates()[0].est.LastRTT() }
 func (l *Link) Delivery() (delivered, recovered uint64) {
 	return l.nDelivered.Load(), l.nRecovered.Load()
+}
+
+// PeerSent is how many application datagrams the peer has sent, as far as
+// what has come of them says: it numbers them. Those not among the delivered
+// are on their way, waited for by repair, or lost.
+func (l *Link) PeerSent() uint64 { return l.nSent.Load() }
+
+// came notes that the datagram numbered seq has.
+func (l *Link) came(seq uint32) {
+	for {
+		now := l.nSent.Load()
+		next := now + uint64(int64(int32(seq+1-uint32(now)))) // the numbers go round at 2^32
+		if int64(next-now) <= 0 || l.nSent.CompareAndSwap(now, next) {
+			return
+		}
+	}
 }
 
 // routeData delivers a (non-FEC) DATA, or reassembles a FRAG.

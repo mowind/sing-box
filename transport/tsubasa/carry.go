@@ -124,11 +124,18 @@ func asDatagram(c classed, err error) ([]byte, error) {
 	return c.b, nil
 }
 
-// offer puts v in q, or sheds it when q is full, as a full socket buffer does.
-func offer[T any](q chan<- T, v T) {
+// shed counts what the queues below had no room for.
+var shed eventLog
+
+// offer puts v in q, or sheds it when q is full, as a full socket buffer
+// does, and says so now and then: to the ends it is loss, and of no path.
+func offer[T any](q chan<- T, v T, logf func(string, ...any), way string) {
 	select {
 	case q <- v:
 	default:
+		if n, due := shed.count(time.Now()); due && logf != nil {
+			logf("relay: dropped %d carried packet(s), the latest %s: %d were waiting already", n, way, cap(q))
+		}
 	}
 }
 
@@ -173,7 +180,7 @@ func (p *CarryPort) WritePacket(pkt []byte) error {
 
 func (p *CarryPort) bareIn(channel uint32, pkt []byte) {
 	p.cameBare.Add(1)
-	p.deliver(channel, pkt)
+	p.deliver(channel, append([]byte(nil), pkt...)) // pkt is in the reader's buffer
 }
 
 func (p *CarryPort) deliver(channel uint32, pkt []byte) {
@@ -184,7 +191,7 @@ func (p *CarryPort) deliver(channel uint32, pkt []byte) {
 	c := p.chans[uint16(channel)]
 	p.mu.Unlock()
 	if c != nil {
-		offer(c.in, pkt)
+		offer(c.in, pkt, nil, "for a session here")
 	}
 }
 
@@ -340,8 +347,7 @@ func (a carryApp) FrontHeadroom() int { return 0 }
 func (a carryApp) nextOut() (classed, error) { return a.port.nextOut() }
 
 func (a carryApp) bareIn(channel uint32, pkt []byte) {
-	a.port.cameBare.Add(1)
-	a.port.deliver(channel, pkt)
+	a.port.bareIn(channel, pkt)
 }
 
 // startCarryPump forwards what the carried sessions send to the chain, in its
@@ -573,7 +579,7 @@ func (w *carriedWire) send(b []byte, addr *net.UDPAddr, bare bool) (int, error) 
 		c := w.carriers[id]
 		w.mu.Unlock()
 		if c != nil {
-			offer(c.back, carriedPacket(b, uint32(channel), bare))
+			offer(c.back, carriedPacket(b, uint32(channel), bare), nil, "on its way back into the chain")
 		}
 	}
 	return len(b), nil
@@ -620,7 +626,7 @@ func (c *carrier) deliver(channel uint32, pkt []byte) {
 	if channel == 0 || channel > 0xffff {
 		return
 	}
-	offer(c.w.in, carriedDatagram{append([]byte(nil), pkt...), carriedPeer(c.id, uint16(channel))})
+	offer(c.w.in, carriedDatagram{append([]byte(nil), pkt...), carriedPeer(c.id, uint16(channel))}, nil, "come out of the chain")
 }
 
 func (c *carrier) ReadApp() ([]byte, error) { return asDatagram(c.nextBack()) }

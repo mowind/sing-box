@@ -6,113 +6,93 @@ import (
 )
 
 const (
-	defaultAutotuneSettle      = 4 * time.Second
-	defaultAutotuneMeasure     = 12 * time.Second
-	defaultAutotuneWatch       = 30 * time.Second
-	defaultAutotuneWatchSample = 6 * time.Second
+	defaultAutotuneSettle  = 4 * time.Second
+	defaultAutotuneMeasure = 12 * time.Second
+	defaultAutotuneWatch   = 30 * time.Second
 )
 
-type tuneCfg struct {
-	obfsMode ObfsMode
-}
-
-func sweepConfigs(ctx context.Context, configs []tuneCfg, apply func(tuneCfg), measure func() int) (tuneCfg, int) {
-	if len(configs) == 0 {
-		return tuneCfg{}, 0
+// tuneModes is what the tuner tries: the obfuscation's two prefixes, which the
+// path may treat differently and which cost the same, the one it is set to
+// first. Without obfuscation (or when using a fixed QUIC/DTLS prefix) there is
+// nothing to try. Nor are the repairs asked for: they follow the loss that is
+// counted, all the time (FECConfig.ask).
+func (c *Client) tuneModes() []ObfsMode {
+	if c.obf == nil {
+		return nil
 	}
-	best, bestScore := configs[0], -1
-	for _, cfg := range configs {
-		if ctx.Err() != nil {
-			break
-		}
-		apply(cfg)
-		score := measure()
-		if ctx.Err() != nil {
-			break
-		}
-		if score > bestScore {
-			best, bestScore = cfg, score
-		}
-	}
-	return best, bestScore
-}
-
-func (c *Client) tuneSpace() []tuneCfg {
-	modes := []ObfsMode{c.cfg.ObfsMode}
-	if c.cfg.Obfs {
-		switch c.cfg.ObfsMode {
-		case ObfsModeQUIC, ObfsModeDTLS:
-			// The chosen look is part of the configuration, not a knob: do not
-			// sweep it back to the plain/TLS prefixes.
-			modes = []ObfsMode{c.cfg.ObfsMode}
-		default:
-			modes = []ObfsMode{ObfsModePlain, ObfsModeTLS}
-		}
-	}
-	var out []tuneCfg
-	for _, m := range modes {
-		out = append(out, tuneCfg{obfsMode: m})
-	}
-	return out
-}
-
-func (c *Client) applyTune(cfg tuneCfg) {
-	if c.obf != nil {
-		c.obf.SetMode(cfg.obfsMode)
+	set := c.cfg.obfsMode()
+	switch set {
+	case ObfsModeQUIC, ObfsModeDTLS:
+		// The chosen look is part of the configuration, not a knob: do not
+		// sweep it back to the plain/TLS prefixes.
+		return nil
+	case ObfsModeTLS:
+		return []ObfsMode{set, ObfsModePlain}
+	default:
+		return []ObfsMode{set, ObfsModeTLS}
 	}
 }
 
-func (c *Client) scoreWindow(ctx context.Context, settle, measure time.Duration) (int, string) {
-	if settle > 0 {
-		timer := time.NewTimer(settle)
+// fate is packets this end sent whose fate is known, and those that did not
+// arrive.
+type fate struct{ known, lost uint64 }
+
+func (f fate) since(was fate) fate { return fate{f.known - was.known, f.lost - was.lost} }
+
+// less says that f lost less than g, beyond what chance would show: what a path
+// is chosen by.
+func (f fate) less(g fate) bool {
+	if f.known == 0 || g.known == 0 {
+		return false
+	}
+	return LessLoss(float64(f.lost)/float64(f.known), float64(f.known), float64(g.lost)/float64(g.known), float64(g.known))
+}
+
+// sentOn is the fate of what this end has sent, on the paths the session has.
+func (c *Client) sentOn() (f fate) {
+	l := c.reportLink()
+	if l == nil {
+		return f
+	}
+	for _, p := range l.Paths() {
+		f.known, f.lost = f.known+p.Fated, f.lost+p.Lost
+	}
+	return f
+}
+
+// fateFor is the fate of what goes in the next d.
+func (c *Client) fateFor(ctx context.Context, d time.Duration) fate {
+	was := c.sentOn()
+	if d > 0 {
+		timer := time.NewTimer(d)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return 0, ""
 		case <-timer.C:
 		}
 	}
-	card := NewScorecard()
-	interval := time.Second
-	if measure < interval && measure > 0 {
-		interval = max(measure/4, 5*time.Millisecond)
+	now := c.sentOn()
+	if now.known < was.known || now.lost < was.lost {
+		return fate{} // another session meanwhile: its counts begin again
 	}
-	end := time.NewTimer(measure)
-	defer end.Stop()
-	t := time.NewTicker(interval)
-	defer t.Stop()
-	sample := func() {
-		st := c.Status()
-		var btlBw float64
-		c.udpMu.Lock()
-		ul := c.udpLink
-		c.udpMu.Unlock()
-		if ul != nil {
-			btlBw = ul.BtlBw()
-		}
-		card.Observe(ScoreSample{
-			RTT:       st.Link.LastRTT,
-			MinRTT:    st.RTT,
-			BtlBw:     btlBw,
-			Loss:      st.Link.InboundLoss,
-			Delivered: st.Link.Delivered,
-			Recovered: st.Link.Recovered,
-		})
-	}
-	for {
-		select {
-		case <-ctx.Done():
-			return card.Score(), ScoreVerdict(card.Score())
-		case <-end.C:
-			sample()
-			score := card.Score()
-			return score, ScoreVerdict(score)
-		case <-t.C:
-			sample()
-		}
-	}
+	return now.since(was)
 }
 
+// bestMode is the mode of those whose packets fared as tried says that loses
+// least; the first, which is the one that is set, unless another clearly does.
+func bestMode(tried []fate) int {
+	best := 0
+	for i, f := range tried {
+		if f.less(tried[best]) {
+			best = i
+		}
+	}
+	return best
+}
+
+// autotuneLoop tries the prefixes and keeps the one that loses less on the way
+// out, the only way they go; and again after the interval, or once the path
+// loses clearly more than it did then.
 func (c *Client) autotuneLoop(ctx context.Context) {
 	settle := c.autotuneSettle
 	if settle <= 0 {
@@ -122,9 +102,12 @@ func (c *Client) autotuneLoop(ctx context.Context) {
 	if measure <= 0 {
 		measure = defaultAutotuneMeasure
 	}
-	const dropThresh = 15
-	configs := c.tuneSpace()
-	if len(configs) <= 1 {
+	watch := c.autotuneWatch
+	if watch <= 0 {
+		watch = defaultAutotuneWatch
+	}
+	modes := c.tuneModes()
+	if modes == nil {
 		return
 	}
 	retune := c.cfg.Autotune
@@ -133,58 +116,28 @@ func (c *Client) autotuneLoop(ctx context.Context) {
 	}
 	for {
 		if c.logger != nil {
-			c.logger.Info("tsubasa: autotune sweeping ", len(configs), " configs (~", (time.Duration(len(configs)) * (settle + measure)).Round(time.Second), ")")
+			c.logger.Info("tsubasa: autotune: trying ", len(modes), " prefixes (~", (time.Duration(len(modes)) * (settle + measure)).Round(time.Second), ")")
 		}
-		best, score := sweepConfigs(ctx, configs, c.applyTune, func() int {
-			sc, _ := c.scoreWindow(ctx, settle, measure)
-			return sc
-		})
+		tried := make([]fate, len(modes))
+		for i, m := range modes {
+			c.obf.SetMode(m) // both are the same length, and the peer reads either
+			c.fateFor(ctx, settle)
+			tried[i] = c.fateFor(ctx, measure)
+		}
 		if ctx.Err() != nil {
 			return
 		}
-		c.applyTune(best)
-		c.lastScore.Store(int32(score))
-		c.lastVerdict.Store(ScoreVerdict(score))
+		best := bestMode(tried)
+		c.obf.SetMode(modes[best])
 		if c.logger != nil {
-			c.logger.Info("tsubasa: autotune chose obfs=", best.obfsMode.String(), " (score ", score, "/100)")
+			c.logger.Info("tsubasa: autotune: chose obfs=", modes[best].String(), " (", tried[best].lost, " of ", tried[best].known, " packets lost)")
 		}
-		if !c.holdUntilRetune(ctx, retune, score, dropThresh) {
-			return
-		}
-	}
-}
-
-func (c *Client) holdUntilRetune(ctx context.Context, retune time.Duration, baseScore, dropThresh int) bool {
-	watchEvery := c.autotuneWatch
-	if watchEvery <= 0 {
-		watchEvery = defaultAutotuneWatch
-	}
-	watchSample := c.autotuneWatchSample
-	if watchSample <= 0 {
-		watchSample = defaultAutotuneWatchSample
-	}
-	timer := time.NewTimer(retune)
-	defer timer.Stop()
-	watch := time.NewTicker(watchEvery)
-	defer watch.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return false
-		case <-timer.C:
-			return true
-		case <-watch.C:
-			cur, verdict := c.scoreWindow(ctx, 0, watchSample)
-			if ctx.Err() != nil {
-				return false
-			}
-			c.lastScore.Store(int32(cur))
-			c.lastVerdict.Store(verdict)
-			if cur < baseScore-dropThresh {
+		for end := time.Now().Add(retune); ctx.Err() == nil && time.Now().Before(end); {
+			if now := c.fateFor(ctx, min(watch, time.Until(end))); tried[best].less(now) {
 				if c.logger != nil {
-					c.logger.Info("tsubasa: autotune score dropped ", baseScore, " -> ", cur, ", re-tuning early")
+					c.logger.Info("tsubasa: autotune: ", now.lost, " of ", now.known, " packets lost now, trying again")
 				}
-				return true
+				break
 			}
 		}
 	}

@@ -28,15 +28,8 @@ func Probe(ctx context.Context, dialer N.Dialer, server M.Socksaddr, cfg Config,
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	init, err := cfg.newInitiator()
-	if err != nil {
-		return 0, err
-	}
-	hello, err := init.Hello()
-	if err != nil {
-		return 0, err
-	}
 	var raw net.Conn
+	var err error
 	if transport == "faketcp" {
 		raw, err = dialFakeTCP(ctx, dialer, server, defaultProbeTimeout)
 	} else {
@@ -60,6 +53,14 @@ func Probe(ctx context.Context, dialer N.Dialer, server M.Socksaddr, cfg Config,
 	}
 
 	if transport == "tcp" {
+		init, err := cfg.newInitiator()
+		if err != nil {
+			return 0, err
+		}
+		hello, err := init.Hello()
+		if err != nil {
+			return 0, err
+		}
 		var c net.Conn = raw
 		if tlsConfig != nil {
 			tc, err := tls.ClientHandshake(ctx, raw, tlsConfig)
@@ -84,34 +85,66 @@ func Probe(ctx context.Context, dialer N.Dialer, server M.Socksaddr, cfg Config,
 		return time.Since(start), nil
 	}
 
-	ob := cfg.newObfuscator()
-	out := hello
-	if ob != nil {
-		out = ob.Wrap(hello)
+	// As the client makes its session: an init that goes unanswered is
+	// followed by another, and the time is the answered one's round trip.
+	_, rtt, err := handshakeOver(ctx, wrapWire(wireNetConn{w: raw}, cfg, nil), cfg)
+	return rtt, err
+}
+
+// ProbeVia is Probe for a server reached through a chain of relays, whose
+// first is at server: the chain's session is made under hop, as a client's
+// would be, and the server's handshake through it is timed, as Probe times a
+// direct one: the client's handshake, an init sent again where none is
+// answered. Nothing is sent on the server's session after its answer.
+func ProbeVia(ctx context.Context, dialer N.Dialer, server M.Socksaddr, hop, cfg Config, transport string, tlsConfig tls.Config) (time.Duration, error) {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultProbeTimeout)
+		defer cancel()
 	}
-	start := time.Now()
-	if _, err := raw.Write(out); err != nil {
-		return 0, err
-	}
-	buf := make([]byte, maxDatagram)
-	n, err := raw.Read(buf)
+	port := NewCarryPort()
+	defer port.Close()
+	hop.Peers = nil
+	hop.carry = nil
+	hop.bare = true
+	hop.noBare = false
+	chain, err := NewClient(ClientOptions{
+		Context:   ctx,
+		Logger:    hop.Logger,
+		Dialer:    dialer,
+		Server:    server,
+		TLSConfig: tlsConfig,
+		Transport: transport,
+		Config:    hop,
+		Handler:   carryApp{port: port},
+	})
 	if err != nil {
 		return 0, err
 	}
-	resp := buf[:n]
-	if ob != nil {
-		if resp, err = ob.UnwrapInPlace(resp); err != nil {
-			return 0, err
-		}
-	}
-	if _, err := init.Finish(resp); err != nil {
+	chain.Start()
+	startCarryPump(ctx, port, chain)
+	defer chain.Close()
+	if err := chain.WaitReady(ctx); err != nil {
 		return 0, err
 	}
-	return time.Since(start), nil
+	inner := carriedConfig(cfg)
+	inner.MaxWire, _ = CarriedSizes(hop.maxWire())
+	wire, err := port.dial()
+	if err != nil {
+		return 0, err
+	}
+	defer wire.Close()
+	stopCancel := context.AfterFunc(ctx, func() { _ = wire.SetReadDeadline(time.Now()) })
+	defer stopCancel()
+	_, rtt, err := handshakeOver(ctx, wire, inner)
+	return rtt, err
 }
 
 // Probe measures handshake RTT to the configured server using the client's transport settings.
 func (c *Client) Probe(ctx context.Context) (time.Duration, error) {
+	if c.chain != nil {
+		return ProbeVia(ctx, c.chain.dialer, c.chain.currentServer(), c.chain.cfg, c.cfg, c.chain.transport, c.chain.tlsConfig)
+	}
 	srv := c.currentServer()
 	switch c.transport {
 	case "tcp":

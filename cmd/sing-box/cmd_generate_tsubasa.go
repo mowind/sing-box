@@ -32,6 +32,7 @@ var (
 	tsubasaLinkVia         string
 	tsubasaLinkName        string
 	tsubasaLinkHop         string
+	tsubasaLinkIP          string
 	tsubasaConfigTag       string
 	tsubasaConfigTransport string
 )
@@ -85,6 +86,7 @@ func init() {
 	commandGenerateTsubasaLink.Flags().StringVar(&tsubasaLinkVia, "via", "", "Password of the chain of relays that carries the session")
 	commandGenerateTsubasaLink.Flags().StringVar(&tsubasaLinkName, "name", "", "Link name; defaults to server")
 	commandGenerateTsubasaLink.Flags().StringVar(&tsubasaLinkHop, "hop", "", "UDP port range for port hopping, e.g. 15000-15999, or off")
+	commandGenerateTsubasaLink.Flags().StringVar(&tsubasaLinkIP, "ip", "", "Tunnel address(es), e.g. 10.9.0.5/24 or 10.9.0.5/24,fd00::5/64")
 	commandGenerate.AddCommand(commandGenerateTsubasaLink)
 
 	commandGenerateTsubasaConfig.Flags().StringVar(&tsubasaConfigTag, "tag", "", "Endpoint tag; defaults to the link name")
@@ -160,6 +162,13 @@ func generateTsubasaLink() error {
 			return fmt.Errorf("tsubasa-link: %w", err)
 		}
 	}
+	linkIP := strings.TrimSpace(tsubasaLinkIP)
+	if linkIP != "" {
+		linkIP, err = protocoltsubasa.ValidateLinkIP(linkIP)
+		if err != nil {
+			return fmt.Errorf("tsubasa-link: ip: %w", err)
+		}
+	}
 	if look != "" {
 		switch {
 		case sni == "":
@@ -197,6 +206,9 @@ func generateTsubasaLink() error {
 	}
 	if via != "" {
 		q.Set("via", via)
+	}
+	if linkIP != "" {
+		q.Set("ip", linkIP)
 	}
 	u.RawQuery = q.Encode()
 	_, err = os.Stdout.WriteString(u.String() + "\n")

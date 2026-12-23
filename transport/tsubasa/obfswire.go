@@ -55,31 +55,33 @@ type obfsWire struct {
 	o *Obfuscator
 }
 
-// obfsReadPool hands each Read its own scratch buffer so two goroutines reading
-// the same wire (pumpWire and drainOld during a make-before-break re-handshake)
-// never share one, while still reusing buffers across reads to avoid a 64 KiB
-// allocation per packet.
-var obfsReadPool = sync.Pool{New: func() any { b := make([]byte, maxDatagram+64); return &b }}
+// obfsPool hands each Read and Write its own scratch buffer so two goroutines
+// reading the same wire (pumpWire and drainOld during a make-before-break
+// re-handshake) never share one, while still reusing buffers across them to avoid
+// a 64 KiB allocation per packet.
+var obfsPool = sync.Pool{New: func() any { b := make([]byte, maxDatagram+64); return &b }}
 
 func (w *obfsWire) Read(p []byte) (int, error) {
-	bp := obfsReadPool.Get().(*[]byte)
-	defer obfsReadPool.Put(bp)
+	bp := obfsPool.Get().(*[]byte)
+	defer obfsPool.Put(bp)
 	buf := *bp
 	for {
 		n, err := w.c.Read(buf)
 		if err != nil {
 			return 0, err // propagate timeouts etc. unchanged
 		}
-		inner, derr := w.o.Unwrap(buf[:n])
+		inner, derr := w.o.UnwrapTo(p, buf[:n])
 		if derr != nil {
 			continue // a stray; the read deadline still bounds the wait
 		}
-		return copy(p, inner), nil // copied into p before the buffer returns to the pool
+		return len(inner), nil
 	}
 }
 
 func (w *obfsWire) Write(p []byte) (int, error) {
-	if _, err := w.c.Write(w.o.Wrap(p)); err != nil {
+	bp := obfsPool.Get().(*[]byte)
+	defer obfsPool.Put(bp)
+	if _, err := w.c.Write(w.o.WrapTo(*bp, p)); err != nil {
 		return 0, err
 	}
 	return len(p), nil
@@ -114,6 +116,14 @@ func (c Config) newObf() *Obfuscator {
 // the caller's persistent, possibly-tuned shaping mode carries across a
 // reconnect); otherwise a fresh obfuscator is derived from cfg.
 func wrapWire(c wireConn, cfg Config, obf *Obfuscator) wireConn {
+	switch u := c.(type) {
+	case *net.UDPConn:
+		c = coalesced(u)
+	case wireNetConn:
+		if udp, ok := u.w.(*net.UDPConn); ok {
+			c = coalesced(udp)
+		}
+	}
 	if cfg.lookSegments() {
 		return &shapedWire{c: c, s: mimic.NewRecordShaper(cfg.PSK)}
 	}

@@ -23,6 +23,7 @@ package tsubasa
 import (
 	"encoding/binary"
 	"errors"
+	"slices"
 )
 
 type FrameType byte
@@ -124,6 +125,14 @@ func ParseAck(v []byte) (FrameAck, bool) {
 		RecvAt:  binary.BigEndian.Uint64(v[25:33]),
 		Hold:    binary.BigEndian.Uint32(v[33:37]),
 	}, true
+}
+
+// FrameTypeOf is the type of the frame a datagram's plaintext begins with.
+func FrameTypeOf(plain []byte) FrameType {
+	if len(plain) == 0 {
+		return 0
+	}
+	return FrameType(plain[0] & typeBits)
 }
 
 // Split takes a datagram's plaintext apart where it lies: the frame with its
@@ -444,6 +453,11 @@ type FrameAck struct {
 // BuildStreamFrame encodes one STREAM frame of plaintext length
 // max(padTo, StreamHdr+len(data)).
 func BuildStreamFrame(token uint32, data []byte, padTo int) ([]byte, error) {
+	return AppendStreamFrame(nil, token, data, padTo)
+}
+
+// AppendStreamFrame is BuildStreamFrame onto dst.
+func AppendStreamFrame(dst []byte, token uint32, data []byte, padTo int) ([]byte, error) {
 	need := StreamHdr + len(data)
 	if padTo < need {
 		padTo = need
@@ -451,12 +465,11 @@ func BuildStreamFrame(token uint32, data []byte, padTo int) ([]byte, error) {
 	if len(data) > 0xFFFF {
 		return nil, ErrFrameBounds
 	}
-	b := make([]byte, StreamHdr, padTo)
-	b[0] = byte(TypeStream)
-	binary.BigEndian.PutUint16(b[1:3], uint16(len(data)))
-	binary.BigEndian.PutUint32(b[3:7], token)
+	b := append(slices.Grow(dst, padTo), byte(TypeStream))
+	b = binary.BigEndian.AppendUint16(b, uint16(len(data)))
+	b = binary.BigEndian.AppendUint32(b, token)
 	b = append(b, data...)
-	return zeroPad(b, padTo), nil
+	return zeroPad(b, len(dst)+padTo), nil
 }
 
 // BuildKEMFrame builds a KEM frame: see the KEM kinds for what n, idx and seed mean

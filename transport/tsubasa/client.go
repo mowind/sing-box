@@ -95,9 +95,7 @@ type Client struct {
 	autotuneSettle       time.Duration
 	autotuneMeasure      time.Duration
 	autotuneWatch        time.Duration
-	autotuneWatchSample  time.Duration
-	lastScore            atomic.Int32
-	lastVerdict          atomic.Value
+	recent               RecentScore // how the session has been in the last two minutes
 	useFakeTCP           atomic.Bool
 	probeOK              atomic.Bool
 	autoWireState        *autoWire
@@ -321,7 +319,6 @@ func NewClient(options ClientOptions) (*Client, error) {
 		c.server = M.SocksaddrFromNet(carriedFar)
 		c.servers = []M.Socksaddr{c.server}
 	}
-	c.lastScore.Store(-1)
 	return c, nil
 }
 
@@ -563,14 +560,17 @@ func (c *Client) RestartSession() {
 	c.closeCurrentTransport()
 }
 
-// RetryUDP restarts an active transport="auto" session so UDP is retried immediately.
+// Score is how good a line the session has had in the last two minutes, out of
+// a hundred; ok is false while nothing has been measured.
+func (c *Client) Score() (points int, ok bool) { return c.recent.Score() }
+
+// ScoreSummary returns the rolling 2-minute score and its verdict.
 func (c *Client) ScoreSummary() (int, string, bool) {
-	sc := int(c.lastScore.Load())
-	if sc < 0 {
+	sc, ok := c.recent.Score()
+	if !ok {
 		return 0, "", false
 	}
-	v, _ := c.lastVerdict.Load().(string)
-	return sc, v, true
+	return sc, ScoreVerdict(sc), true
 }
 
 func (c *Client) Diag() LossDiagSnapshot {
@@ -1388,13 +1388,11 @@ func (c *Client) runDatagramSessionWith(conn0 wireConn, l *Link, fakeTCP bool) (
 			c.statusReportLoop(sesCtx)
 		}()
 	}
-	if c.cfg.Report > 0 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			c.reportLoop(sesCtx)
-		}()
-	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		c.watchLoop(sesCtx)
+	}()
 
 	var sessionErr error
 	select {
@@ -2019,12 +2017,12 @@ func (c *Client) cardSample() ScoreSample {
 	}
 	delivered, recovered := l.Delivery()
 	s := ScoreSample{
-		Silent: l.Silent(), Delivered: delivered, Recovered: recovered,
-		Up: c.upBytes.Load(), Down: c.downBytes.Load(), Window: l.Params().Win,
+		Silent: l.Silent(), Sent: l.PeerSent(), Delivered: delivered, Recovered: recovered,
+		Window: l.Params().Win,
 	}
 	for _, p := range l.Paths() {
 		s.Paths = append(s.Paths, PathSample{
-			ID: p.ID, Active: p.Active, MinRTT: p.MinRTT, SRTT: p.SRTT, RTTVar: p.RTTVar, Queue: p.Queue,
+			ID: p.ID, Active: p.Active, CarriesIn: p.CarriesIn(), MinRTT: p.MinRTT, SRTT: p.SRTT, RTTVar: p.RTTVar, Queue: p.Queue,
 			Rate: p.Rate, Pressed: p.Pressed, LossOut: p.Loss, OutKnown: p.Known, LossIn: p.LossIn, InKnown: p.InKnown,
 			Came: p.Came, Went: p.Went,
 		})
@@ -2032,29 +2030,43 @@ func (c *Client) cardSample() ScoreSample {
 	return s
 }
 
-// reportLoop samples path quality once a second and emits a scorecard every
-// Report interval (and once on shutdown).
-func (c *Client) reportLoop(ctx context.Context) {
-	card := NewScorecard()
-	sample := time.NewTicker(time.Second)
-	emit := time.NewTicker(c.cfg.Report)
-	defer sample.Stop()
-	defer emit.Stop()
+// watchLoop looks at the session once a second, for its score, and emits a
+// scorecard every Report interval (and once on shutdown).
+func (c *Client) watchLoop(ctx context.Context) {
+	look := time.NewTicker(time.Second)
+	defer look.Stop()
+	var card *Scorecard
+	var emit <-chan time.Time
 	emitCard := func() {
+		if card == nil {
+			return
+		}
 		s := card.Render()
 		if c.cfg.OnReport != nil {
 			c.cfg.OnReport(s)
 		} else if c.logger != nil {
 			c.logger.Info(s)
 		}
+		card = NewScorecard()
+	}
+	if c.cfg.Report > 0 {
+		card = NewScorecard()
+		t := time.NewTicker(c.cfg.Report)
+		defer t.Stop()
+		emit = t.C
 	}
 	for {
 		select {
 		case <-ctx.Done():
 			emitCard()
 			return
-		case <-sample.C:
-			card.Observe(c.cardSample())
+		case <-look.C:
+			s := c.cardSample()
+			c.recent.Observe(s)
+			if card == nil {
+				continue
+			}
+			card.Observe(s)
 			if hops := c.Hops(); len(hops) > 1 {
 				hs := make([]HopSample, len(hops))
 				for i, h := range hops {
@@ -2062,9 +2074,8 @@ func (c *Client) reportLoop(ctx context.Context) {
 				}
 				card.ObserveHops(hs)
 			}
-		case <-emit.C:
+		case <-emit:
 			emitCard()
-			card = NewScorecard()
 		}
 	}
 }
@@ -2254,13 +2265,11 @@ func (c *Client) runTCPSessionWith(sc *StreamConn, l *Link) (bool, wireConn, *Li
 			c.statusReportLoop(sesCtx)
 		}()
 	}
-	if c.cfg.Report > 0 {
-		bgWg.Add(1)
-		go func() {
-			defer bgWg.Done()
-			c.reportLoop(sesCtx)
-		}()
-	}
+	bgWg.Add(1)
+	go func() {
+		defer bgWg.Done()
+		c.watchLoop(sesCtx)
+	}()
 	if len(c.servers) > 0 {
 		bgWg.Add(1)
 		go func() {
@@ -2672,23 +2681,28 @@ func (c *Client) currentStreamLink() *Link {
 }
 
 func (c *Client) sendStream(token uint32, p []byte, filler bool) error {
+	now := time.Now()
 	c.mu.Lock()
 	c.udpMu.Lock()
 	tun, l := c.udpWire, c.udpLink
 	c.udpMu.Unlock()
+	c.lastTX = now
 	c.mu.Unlock()
 	if l == nil || tun == nil {
 		return ErrNoStreams
 	}
-	wire, err := l.EncodeStream(token, p, filler)
+	bp := c.txBufPool.Get().(*[]byte)
+	defer func() {
+		*bp = (*bp)[:0]
+		c.txBufPool.Put(bp)
+	}()
+	wire, err := l.AppendStream((*bp)[:0], token, p, filler, now)
 	if err != nil {
 		return err
 	}
+	*bp = wire
 	c.upBytes.Add(uint64(len(p)))
-	c.mu.Lock()
-	c.lastTX = time.Now()
-	c.mu.Unlock()
-	c.udpLastTX.Store(time.Now().UnixNano())
+	c.udpLastTX.Store(now.UnixNano())
 	if bw, ok := tun.(bareWire); ok {
 		_, err = bw.writeBare(wire)
 		return err
@@ -2701,29 +2715,34 @@ func (c *Client) sendStreamBatch(token uint32, pkts [][]byte, filler []bool) err
 	if len(pkts) == 0 {
 		return nil
 	}
+	now := time.Now()
 	c.mu.Lock()
 	c.udpMu.Lock()
 	tun, l := c.udpWire, c.udpLink
 	c.udpMu.Unlock()
+	c.lastTX = now
 	c.mu.Unlock()
 	if l == nil || tun == nil {
 		return ErrNoStreams
 	}
+	bp := c.txBufPool.Get().(*[]byte)
+	defer func() {
+		*bp = (*bp)[:0]
+		c.txBufPool.Put(bp)
+	}()
 	var firstErr error
 	bw, hasBare := tun.(bareWire)
 	for i, p := range pkts {
-		wire, err := l.EncodeStream(token, p, filler[i])
+		wire, err := l.AppendStream((*bp)[:0], token, p, filler[i], now)
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}
 			continue
 		}
+		*bp = wire
 		c.upBytes.Add(uint64(len(p)))
-		c.mu.Lock()
-		c.lastTX = time.Now()
-		c.mu.Unlock()
-		c.udpLastTX.Store(time.Now().UnixNano())
+		c.udpLastTX.Store(now.UnixNano())
 		if hasBare {
 			if _, err := bw.writeBare(wire); err != nil {
 				if firstErr == nil {
